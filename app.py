@@ -1885,7 +1885,38 @@ def main() -> int:
     return 0
 
 
+# ===== RENDER / GUNICORN =====
+import os
+import threading
+
+_started = False
+_lock = threading.Lock()
+
+def _start_bot():
+    global _started
+    with _lock:
+        if _started:
+            return
+        _started = True
+    settings = Settings.load(".env")
+    setup_logging(settings.log_level)
+    problems = settings.problems()
+    if problems:
+        print("Konfiguratsiya xatolari:", problems, flush=True)
+        return
+    print("AIZERE bot ishga tushmoqda...", flush=True)
+    run(settings)
+
+def app(environ, start_response):
+    # Render portni tekshirganda botni ishga tushiramiz
+    if not _started:
+        threading.Thread(target=_start_bot, daemon=True).start()
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"AIZERE ishlayapti"]
+
 if __name__ == "__main__":
     import sys
-    sys.exit(main())
-
+    if "--session" in sys.argv:
+        _generate_session()
+    else:
+        _start_bot()
