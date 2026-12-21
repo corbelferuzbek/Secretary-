@@ -32,20 +32,11 @@ def load_env():
             if "=" in line and not line.strip().startswith("#"):
                 k,v=line.split("=",1); vals[k.strip()]=v.strip().strip("\"'")
     vals.update(os.environ); return vals
-E=load_env()
-def g(k,d=""):
-    v=(E.get(k) or d).strip().strip("\"'").strip()
-    return v or d
+E=load_env(); g=lambda k,d="": E.get(k) or d
 API_ID=int(g("TELEGRAM_API_ID","0") or 0); API_HASH=g("TELEGRAM_API_HASH"); SESSION=g("TELEGRAM_SESSION")
 OWNER=int(g("OWNER_TELEGRAM_ID","0") or 0); OWNER_NAME=g("OWNER_NAME","Feruzbek Ro'ziboyev")
 GROQ_KEY=g("GROQ_API_KEY"); MODEL=g("GROQ_MODEL","openai/gpt-oss-120b")
-GEMINI_KEY=g("GEMINI_API_KEY")
-VISION_MODEL=g("VISION_MODEL","gemini-3.5-flash-lite")
-VISION_FALLBACK=g("VISION_FALLBACK","gemini-3.1-flash-lite")
-GROQ_VISION_MODEL=g("GROQ_VISION_MODEL","meta-llama/llama-4-scout-17b-16e-instruct")
-if GROQ_KEY.startswith(("AIza","AQ.")) and GEMINI_KEY.startswith("gsk_"):
-    GROQ_KEY,GEMINI_KEY=GEMINI_KEY,GROQ_KEY
-    log.warning("GROQ_API_KEY va GEMINI_API_KEY joyi almashgan edi, kodda tuzatildi")
+VISION_MODEL=g("VISION_MODEL","meta-llama/llama-4-scout-17b-16e-instruct")
 WHISPER_MODEL=g("WHISPER_MODEL","whisper-large-v3-turbo")
 TAVILY=g("TAVILY_API_KEY"); BOT_TOKEN=g("BOT_TOKEN"); API_TOKEN=g("API_TOKEN")
 DB_PATH=g("AIZERE_DB_PATH","data/aizere.db"); COOLDOWN=int(g("COOLDOWN_SECONDS","60"))
@@ -99,6 +90,7 @@ def get_prompt(sc):
 class AIError(Exception):
     def __init__(s,kind): s.kind=kind
 def _post(url,headers,payload,timeout=60):
+    headers=dict(headers); headers.setdefault("User-Agent","Aizere/1.0")
     req=urllib.request.Request(url,data=json.dumps(payload).encode(),headers=headers,method="POST")
     try:
         with urllib.request.urlopen(req,timeout=timeout) as r: return r.status,json.loads(r.read())
@@ -116,50 +108,15 @@ async def ai_complete(messages,model=None,max_tokens=700):
             try: return body["choices"][0]["message"]["content"].strip()
             except Exception: raise AIError("bad_response")
         if st==429: raise AIError("quota")
-        if st in (401,403):
-            err=(body.get("error") or {}) if isinstance(body,dict) else {}
-            log.error("groq auth %s code=%s model=%s",st,err.get("code"),payload.get("model"))
-            raise AIError(f"auth{st}")
+        if st in (401,403): raise AIError("auth")
         if attempt<2: await asyncio.sleep(1.5*(attempt+1))
     raise AIError("transient")
-VISION_PROMPT=("Faqat ko'rganingni ayt: buyum, rang, holat, nuqson, rasmdagi yozuv. "
-    "Aniq ko'rmagan narsangni taxmin qilma, 'aniq ko'rinmayapti' deb yoz. "
-    "Narx, va'da, maslahat berma. Qisqa va fakt bilan yoz.")
-async def _gemini_vision(model,image_bytes,caption):
-    if not GEMINI_KEY: raise AIError("not_configured")
-    b64=base64.b64encode(image_bytes).decode()
-    prompt=VISION_PROMPT+(f"\nMijoz izohi: {caption}" if caption else "")
-    payload={"contents":[{"parts":[{"text":prompt},
-        {"inline_data":{"mime_type":"image/jpeg","data":b64}}]}],
-        "generationConfig":{"maxOutputTokens":500,"temperature":0.1}}
-    url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    st,body=await asyncio.to_thread(_post,url,{"x-goog-api-key":GEMINI_KEY,"Content-Type":"application/json"},payload)
-    if st==429: raise AIError("quota")
-    if st in (400,401,403,404): raise AIError("auth")
-    if st!=200: raise AIError("transient")
-    try:
-        parts=body["candidates"][0]["content"]["parts"]
-        text="".join(x.get("text","") for x in parts).strip()
-    except Exception: raise AIError("bad_response")
-    if not text: raise AIError("bad_response")
-    return text
-async def _groq_vision(image_bytes,caption):
-    b64=base64.b64encode(image_bytes).decode()
-    msgs=[{"role":"system","content":VISION_PROMPT},
-          {"role":"user","content":[{"type":"text","text":caption or "Bu rasmda nima bor?"},
-           {"type":"image_url","image_url":{"url":f"data:image/jpeg;base64,{b64}"}}]}]
-    return await ai_complete(msgs,model=GROQ_VISION_MODEL,max_tokens=600)
 async def ai_vision(image_bytes,caption):
-    """Ko'z: Gemini 3.5 Flash-Lite -> Gemini 3.1 Flash-Lite -> Groq vision."""
-    last=None
-    for model in (VISION_MODEL,VISION_FALLBACK):
-        if not model: continue
-        try: return await _gemini_vision(model,image_bytes,caption)
-        except AIError as e:
-            last=e; log.warning("vision %s: %s",model,e.kind)
-    try: return await _groq_vision(image_bytes,caption)
-    except AIError as e:
-        log.warning("vision groq: %s",e.kind); raise last or e
+    b64=base64.b64encode(image_bytes).decode()
+    msgs=[{"role":"system","content":get_prompt("global")},
+          {"role":"user","content":[{"type":"text","text":caption or "Bu rasmda nima bor? Qisqa tasvirla."},
+           {"type":"image_url","image_url":{"url":f"data:image/jpeg;base64,{b64}"}}]}]
+    return await ai_complete(msgs,model=VISION_MODEL,max_tokens=600)
 async def ai_transcribe(audio_bytes,filename="voice.ogg"):
     # Groq Whisper, multipart qo'lda yig'iladi
     boundary="----aizere"+hashlib.md5(str(time.time()).encode()).hexdigest()
@@ -171,7 +128,7 @@ async def ai_transcribe(audio_bytes,filename="voice.ogg"):
     def send():
         req=urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions",
             data=b"".join(parts),method="POST",
-            headers={"Authorization":f"Bearer {GROQ_KEY}","Content-Type":f"multipart/form-data; boundary={boundary}"})
+            headers={"Authorization":f"Bearer {GROQ_KEY}","User-Agent":"Aizere/1.0","Content-Type":f"multipart/form-data; boundary={boundary}"})
         with urllib.request.urlopen(req,timeout=90) as r: return json.loads(r.read())
     data=await asyncio.to_thread(send); return (data.get("text") or "").strip()
 async def web_search(query):
@@ -279,7 +236,7 @@ async def secretary_reply(cid,text,name=""):
     if card: msgs.append({"role":"system","content":card})
     try: raw=await ai_complete(msgs)
     except AIError as e:
-        if e.kind in ("quota","not_configured") or e.kind.startswith("auth"):
+        if e.kind in ("quota","auth","not_configured"):
             set_state("paused","1"); await notify_owner(f"⛔ Aizere to'xtatildi (AI: {e.kind}). /azresume bilan yoqing.")
         return ("deferred",30)
     approval="[[APPROVAL]]" in raw.upper(); important="[[IMPORTANT]]" in raw.upper()
@@ -308,7 +265,7 @@ async def secretary_reply(cid,text,name=""):
 
 # ---------- komandalar ----------
 HELP="""Aizere buyruqlari:
-/azstatus /azkeycheck /azpause /azresume /azstop
+/azstatus /azpause /azresume /azstop
 /azallow ID /azdeny ID /azlist
 /azpending /azapprove ID /azreject ID /azqueue [approve all|reject all]
 /azapproval auto|smart|strict|manual
@@ -359,26 +316,12 @@ async def handle_command(text,send):
         add_msg(OWNER,"assistant",out); return out
     cmd,_,rest=t.partition(" "); cmd=cmd.lower().split("@")[0][3:]; rest=rest.strip()
     try:
-        if cmd=="keycheck":
-            def desc(k,prefix):
-                if not k: return "yo'q"
-                fmt="to'g'ri format" if k.startswith(prefix) else "FORMAT XATO"
-                return f"{fmt}, uzunlik {len(k)}"
-            lines=[f"Groq kalit: {desc(GROQ_KEY,('gsk_',))}",
-                   f"Gemini kalit: {desc(GEMINI_KEY,('AIza','AQ.'))}",
-                   f"Model: {MODEL}",f"Vision: {VISION_MODEL}"]
-            try:
-                await ai_complete([{"role":"user","content":"1 deb yoz"}],max_tokens=5)
-                lines.append("Groq test: ✅ ishlayapti")
-            except AIError as e:
-                lines.append(f"Groq test: ❌ {e.kind}")
-            return "\n".join(lines)
         if cmd=="help": return HELP
         if cmd=="status":
             return (f"{'⏸ PAUSED' if paused() else '▶️ ACTIVE'} | tasdiq: {state('approval_mode','smart')}\n"
                     f"Allowlist: {one('SELECT COUNT(*) c FROM policy WHERE allowed=1')['c']} | "
                     f"Kutilmoqda: {one(chr(34)+'SELECT COUNT(*) c FROM pending WHERE status='+chr(39)+'pending'+chr(39)+chr(34))['c'] if False else one('SELECT COUNT(*) c FROM pending WHERE status=?',('pending',))['c']}\n"
-                    f"Model: {MODEL} | Vision: {VISION_MODEL} -> {VISION_FALLBACK} -> Groq")
+                    f"Model: {MODEL} | Vision: {VISION_MODEL}")
         if cmd=="pause": set_state("paused","1"); return "⏸ To'xtatildi."
         if cmd=="resume": set_state("emergency","0"); set_state("paused","0"); return "▶️ Yoqildi (faqat allowlist)."
         if cmd=="stop": set_state("emergency","1"); set_state("paused","1"); return "🛑 Favqulodda to'xtatildi. /azresume bilan qayta yoqiladi."
@@ -555,11 +498,7 @@ class App:
             # rasm (2-daraja)
             elif event.photo:
                 data=await event.download_media(file=bytes)
-                try: desc=redact(await ai_vision(data,text))
-                except AIError as e:
-                    await notify_owner(f"⚠️ {name} ({cid}) rasm yubordi, vision ishlamadi ({e.kind}). O'zingiz ko'ring.")
-                    await self.send(cid,"Rasmni hozir ko'ra olmadim, egasiga xabar berdim. Yozib yuborsangiz ham bo'ladi.")
-                    return
+                desc=redact(await ai_vision(data,text))
                 add_msg(cid,"user",f"[rasm] {text} | Tasvir: {desc}")
                 await self.deliver(cid,await secretary_reply(cid,f"Mijoz rasm yubordi. Tasvir: {desc}. Izohi: {text}",name),name); return
             # fayl (2-daraja)
