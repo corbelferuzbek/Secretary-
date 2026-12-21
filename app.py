@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aizere — shaxsiy AI Telegram kotib. 1-4 daraja bitta faylda.
+"""AZCC — Aizere Control Center. Shaxsiy AI Telegram kotib + boshqaruv markazi, bitta faylda.
 Render: gunicorn app:app --workers 1 --threads 4 --timeout 120
 Kerak: telethon. Qolgani stdlib."""
 from __future__ import annotations
@@ -91,7 +91,7 @@ DEFAULT_PROMPTS={
 "tasks":"Vazifani Analyze, Execute, Verify bosqichlarida matn bilan bajar. Buyruq bajarma."}
 for sc,content in DEFAULT_PROMPTS.items():
     if not one("SELECT 1 FROM prompts WHERE scope=?",(sc,)):
-        ex("INSERT INTO prompts VALUES(?,1,?,'active')",(sc,content))
+        ex("INSERT INTO prompts(scope,version,content,status) VALUES(?,1,?,'active')",(sc,content))
 def get_prompt(sc):
     r=one("SELECT content FROM prompts WHERE scope=? AND status='active'",(sc,)); return r["content"] if r else DEFAULT_PROMPTS[sc]
 
@@ -241,7 +241,7 @@ def parse_when(text):
     return None
 def touch_client(cid,name="",username=""):
     now=time.time()
-    ex("""INSERT INTO clients VALUES(?,?,?,?,?,'','',1) ON CONFLICT(chat_id) DO UPDATE SET
+    ex("""INSERT INTO clients(chat_id,name,username,first_at,last_at,topics,notes,cnt) VALUES(?,?,?,?,?,'','',1) ON CONFLICT(chat_id) DO UPDATE SET
         name=COALESCE(NULLIF(excluded.name,''),clients.name),
         username=COALESCE(NULLIF(excluded.username,''),clients.username),
         last_at=excluded.last_at,cnt=clients.cnt+1""",(cid,name,username,now,now))
@@ -251,9 +251,15 @@ def client_card(cid):
     return (f"Mijoz: {r['name'] or cid} (@{r['username'] or '-'}), xabarlar {r['cnt']}, "
             f"oxirgi {datetime.fromtimestamp(r['last_at'],TZ).strftime('%d.%m %H:%M')}"
             +(f", mavzular: {r['topics']}" if r["topics"] else ""))
-def add_msg(cid,role,content): ex("INSERT INTO msgs(chat_id,role,content,ts) VALUES(?,?,?,?)",(cid,role,redact(content),time.time()))
-def history(cid,n=12):
-    rows=q("SELECT role,content FROM msgs WHERE chat_id=? ORDER BY id DESC LIMIT ?",(cid,n))
+def add_msg(cid,role,content):
+    try: return log_msg(cid,role,content)
+    except Exception: return ex("INSERT INTO msgs(chat_id,role,content,ts) VALUES(?,?,?,?)",(cid,role,redact(content),time.time()))
+def history(cid,n=12,conv_id=0):
+    if conv_id:
+        rows=q("SELECT role,content FROM msgs WHERE conv_id=? ORDER BY id DESC LIMIT ?",(conv_id,n))
+    else:
+        try: rows=q("SELECT role,content FROM msgs WHERE chat_id=? AND project_id=? ORDER BY id DESC LIMIT ?",(cid,active_pid(),n))
+        except Exception: rows=q("SELECT role,content FROM msgs WHERE chat_id=? ORDER BY id DESC LIMIT ?",(cid,n))
     return [{"role":"assistant" if r["role"] in ("assistant","owner") else "user","content":r["content"]} for r in reversed(rows)]
 def rate_ok(cid):
     now=time.time(); last=one("SELECT MAX(ts) m FROM rate WHERE chat_id=?",(cid,))["m"]
@@ -270,7 +276,7 @@ async def secretary_reply(cid,text,name=""):
     if paused() or not allowed(cid): return None
     ok,wait=rate_ok(cid)
     if not ok: return ("deferred",wait)
-    mems=q("SELECT content FROM memories ORDER BY id DESC LIMIT 8")
+    mems=q("SELECT content FROM memories WHERE scope='common' OR project_id=? ORDER BY pinned DESC,id DESC LIMIT 8",(active_pid(),))
     system=get_prompt("global")+"\n\n"+get_prompt("secretary")
     if mems: system+="\n\nXotira:\n"+"\n".join("- "+m["content"] for m in mems)
     msgs=[{"role":"system","content":system}]+history(cid)
@@ -284,7 +290,7 @@ async def secretary_reply(cid,text,name=""):
         return ("deferred",30)
     approval="[[APPROVAL]]" in raw.upper(); important="[[IMPORTANT]]" in raw.upper()
     for t in re.findall(r"\[\[\s*TASK\s*:\s*(.{1,300}?)\s*\]\]",raw,re.I|re.S):
-        if not contains_secret(t): ex("INSERT INTO tasks(title,detail,ts) VALUES(?,?,?)",(t.strip(),f"chat {cid}",time.time()))
+        if not contains_secret(t): ex("INSERT INTO tasks(title,detail,ts,scope,project_id) VALUES(?,?,?,'project',?)",(t.strip(),f"chat {cid}",time.time(),active_pid()))
     reply=redact(re.sub(r"\[\[.*?\]\]","",raw,flags=re.S).strip())
     if not reply: return None
     mode=state("approval_mode","smart")
@@ -294,9 +300,10 @@ async def secretary_reply(cid,text,name=""):
     elif mode=="smart" and (SENSITIVE.search(reply) or approval): reason="javobda sezgir mavzu"
     elif mode=="manual": reason="manual rejim"
     if reason:
-        pid=ex("INSERT INTO pending(chat_id,orig,draft,reason,ts) VALUES(?,?,?,?,?)",
-               (cid,trunc(text,1000),reply,reason,time.time())).lastrowid
-        await notify_owner(f"📝 Tasdiq #{pid} ({reason})\n{name or cid}\nXabar: {trunc(text,400)}\n\nJavob:\n{trunc(reply,700)}",pid)
+        pid=ex("INSERT INTO pending(chat_id,orig,draft,reason,ts,project_id) VALUES(?,?,?,?,?,?)",
+               (cid,trunc(text,1000),reply,reason,time.time(),active_pid())).lastrowid
+        journal("pending",f"{name or cid} tasdiq kutayapti: {trunc(text,150)}",cid)
+        await notify_owner(f"📝 Tasdiq #{pid} ({reason})\n{name or client_name(cid)}\nXabar: {trunc(text,400)}\n\nJavob:\n{trunc(reply,700)}",pid)
         return None
     ex("INSERT INTO rate VALUES(?,?)",(cid,time.time()))
     first=one("SELECT COUNT(*) c FROM msgs WHERE chat_id=? AND role='assistant'",(cid,))["c"]==0
@@ -345,18 +352,28 @@ def digest():
     if tasks: lines.append("✅ Vazifalar: "+"; ".join(t["title"] for t in tasks))
     return "\n".join(lines)
 
-async def handle_command(text,send):
+async def handle_command(text,send,conv_id=0,source="telegram"):
     t=text.strip(); low=t.lower()
     if not low.startswith("/az"):
+        if "hisobotni beraver" in low or low.strip() in ("hisobotni ber","hisobot beraver"):
+            r=deliver_report()
+            return r["content"] if r else "Tayyor hisobot yo'q. 21:30 da tayyor bo'ladi."
         if "eslat" in low and parse_when(t):
             due=parse_when(t); clean=re.sub(r"(?i)\beslat\w*\b","",t).strip(" ,.")
-            rid=ex("INSERT INTO reminders(text,due) VALUES(?,?)",(clean[:500],due.timestamp())).lastrowid
-            return f"⏰ Eslatma #{rid}: {due.strftime('%d.%m %H:%M')} — {clean}"
-        add_msg(OWNER,"user",t)
+            scope="common" if "umumiy" in low else "project"
+            rid=ex("INSERT INTO reminders(text,due,scope,project_id) VALUES(?,?,?,?)",(clean[:500],due.timestamp(),scope,active_pid())).lastrowid
+            return f"⏰ Eslatma #{rid} ({scope}): {due.strftime('%d.%m %H:%M')} — {clean}"
+        if not conv_id: conv_id=get_conv("telegram_owner" if source=="telegram" else "owner_topic",OWNER,"Telegram" if source=="telegram" else "Asosiy")
+        log_msg(OWNER,"user",t,source=source,conv_id=conv_id)
         try:
-            out=redact(await ai_complete([{"role":"system","content":get_prompt("global")+"\n\n"+get_prompt("chat")}]+history(OWNER),max_tokens=900))
+            ctx=retrieval_context(t)
+            out=redact(await ai_complete([{"role":"system","content":get_prompt("global")+"\n\n"+get_prompt("chat")+
+                "\n\nSen AZCC orqali hamma suhbat va jurnalni ko'rasan. Quyidagi yozuvlarga tayanib javob ber, yozuvda bo'lmasa topilmadi de, o'ylab topma.\n\n"+ctx}]
+                +history(OWNER,conv_id=conv_id),max_tokens=900))
         except AIError as e: return f"AI xatosi: {e.kind}"
-        add_msg(OWNER,"assistant",out); return out
+        log_msg(OWNER,"assistant",out,source=source,conv_id=conv_id)
+        asyncio.create_task(auto_memory(t,"common","suhbat"))
+        return out
     cmd,_,rest=t.partition(" "); cmd=cmd.lower().split("@")[0][3:]; rest=rest.strip()
     try:
         if cmd=="keycheck":
@@ -437,6 +454,13 @@ async def handle_command(text,send):
             return "\n".join(client_card(r["chat_id"]) for r in q("SELECT chat_id FROM clients ORDER BY last_at DESC LIMIT 20")) or "Yo'q."
         if cmd=="client": return client_card(int(rest)) or "Topilmadi."
         if cmd=="digest": return digest() or "Bugun hech kim yozmadi."
+        if cmd=="report":
+            if rest=="build":
+                r=await build_report(); return f"📊 {r['date']} sana uchun hisobot tayyor."
+            r=deliver_report(); return r["content"] if r else "Tayyor hisobot yo'q."
+        if cmd=="archive":
+            try: return "🗄 Yuborildi: "+await send_archive(rest or "daily")
+            except Exception as e: return f"Arxiv xatosi: {e}"
         if cmd=="calendar":
             return "\n".join(f"#{r['id']} {datetime.fromtimestamp(r['at'],TZ).strftime('%d.%m %H:%M')} — {r['title']}"
                 for r in q("SELECT * FROM events WHERE at>=? ORDER BY at",(time.time()-3600,))) or "Uchrashuv yo'q."
@@ -452,11 +476,18 @@ async def handle_command(text,send):
             parts=rest.split(None,2)
             if not parts or parts[0] in DEFAULT_PROMPTS:
                 sc=parts[0] if parts else "global"; return f"[{sc}]\n{get_prompt(sc)}"
+            if parts[0]=="set" and len(parts)==3:
+                sc,content=parts[1],parts[2]
+                if contains_secret(content): return "Promptda secret bo'lmasin."
+                v=(one("SELECT COALESCE(MAX(version),0) m FROM prompts WHERE scope=?",(sc,))["m"])+1
+                ex("UPDATE prompts SET status='superseded' WHERE scope=? AND status='active'",(sc,))
+                ex("INSERT INTO prompts(scope,version,content,status) VALUES(?,?,?,'active')",(sc,v,content))
+                return f"✅ {sc} prompti darrov kuchga kirdi v{v}"
             if parts[0]=="propose" and len(parts)==3:
                 sc,content=parts[1],parts[2]
                 if contains_secret(content): return "Promptda secret bo'lmasin."
                 v=(one("SELECT COALESCE(MAX(version),0) m FROM prompts WHERE scope=?",(sc,))["m"])+1
-                ex("INSERT INTO prompts VALUES(?,?,?,'proposed')",(sc,v,content)); return f"Taklif v{v}. /azprompt approve {sc} {v}"
+                ex("INSERT INTO prompts(scope,version,content,status) VALUES(?,?,?,'proposed')",(sc,v,content)); return f"Taklif v{v}. /azprompt approve {sc} {v}"
             if parts[0]=="approve":
                 sc,v=parts[1],int(parts[2])
                 ex("UPDATE prompts SET status='superseded' WHERE scope=? AND status='active'",(sc,))
@@ -481,17 +512,32 @@ async def handle_command(text,send):
 async def scheduler():
     while True:
         try:
-            for r in q("SELECT * FROM reminders WHERE done=0 AND due<=?",(time.time(),)):
-                ex("UPDATE reminders SET done=1 WHERE id=?",(r["id"],))
-                await notify_owner(f"⏰ Eslatma #{r['id']}: {r['text']}")
-            for r in q("SELECT * FROM events WHERE reminded=0 AND at-3600<=? AND at>=?",(time.time(),time.time()-600)):
+            for r in q("SELECT * FROM reminders WHERE done=0 AND due<=? AND (scope='common' OR project_id=?)",(time.time(),active_pid())):
+                if r["repeat"]:
+                    delta={"daily":86400,"weekly":604800,"monthly":2592000}.get(r["repeat"],0)
+                    ex("UPDATE reminders SET due=due+? WHERE id=?",(delta,r["id"])) if delta else ex("UPDATE reminders SET done=1 WHERE id=?",(r["id"],))
+                else: ex("UPDATE reminders SET done=1 WHERE id=?",(r["id"],))
+                await notify_owner(f"⏰ Eslatma #{r['id']} ({r['scope']}): {r['text']}")
+            for r in q("SELECT * FROM events WHERE reminded=0 AND at-3600<=? AND at>=? AND (scope='common' OR project_id=?)",(time.time(),time.time()-600,active_pid())):
                 ex("UPDATE events SET reminded=1 WHERE id=?",(r["id"],))
                 await notify_owner(f"📅 1 soatdan keyin: {r['title']} ({datetime.fromtimestamp(r['at'],TZ).strftime('%H:%M')})")
             now=datetime.now(TZ); today=now.strftime("%Y-%m-%d")
-            if now.hour==DIGEST_HOUR and now.minute<2 and state("digest_sent")!=today:
-                d=digest()
-                if d: await notify_owner(d)
-                set_state("digest_sent",today)
+            if now.hour==21 and now.minute>=30 and state("report_ready_sent")!=today:
+                set_state("report_ready_sent",today)
+                r=await build_report(today)
+                if app_ref and app_ref.panel and state("panel_chat")=="1":
+                    from telethon import Button
+                    await app_ref.panel.send_message(OWNER,
+                        f"📊 {now.strftime('%d.%m.%Y')} sana uchun hisobot tayyor.",
+                        buttons=[[Button.inline("Hisobotni beraver",f"report:{today}".encode())]])
+                else:
+                    await notify_owner(f"📊 {now.strftime('%d.%m.%Y')} sana uchun hisobot tayyor.")
+                try: await send_archive("daily")
+                except Exception as e: await notify_owner(f"⚠️ Kunlik arxiv ketmadi: {e}")
+                import calendar as _cal
+                if now.day==_cal.monthrange(now.year,now.month)[1]:
+                    try: await send_archive("monthly")
+                    except Exception as e: await notify_owner(f"⚠️ Oylik arxiv ketmadi: {e}")
             # proaktiv: 3 kun javobsiz mijoz, kuniga ko'pi 2 xabar
             if now.hour==10 and now.minute<2 and state("proactive_sent")!=today:
                 old=q("""SELECT chat_id,MAX(ts) m FROM msgs WHERE role='user' GROUP BY chat_id
@@ -539,12 +585,20 @@ class App:
             if event.out:
                 if event.chat_id==OWNER and text:
                     await self.client.send_message("me",(await handle_command(text,self.send))[:4000])
+                elif text and event.chat_id and event.chat_id!=OWNER:
+                    log_msg(event.chat_id,"owner",text,source="telegram",sender=OWNER_NAME)
                 return
             sender=await event.get_sender()
             if not sender or getattr(sender,"bot",False) or sender.id==OWNER: return
             cid=event.chat_id; name=" ".join(filter(None,[getattr(sender,"first_name",None),getattr(sender,"last_name",None)]))
             touch_client(cid,name,getattr(sender,"username","") or "")
-            if not allowed(cid) or paused(): return
+            if not allowed(cid) or paused():
+                if text and ex("INSERT OR IGNORE INTO seen VALUES(?,?)",(cid,event.id)).rowcount:
+                    log_msg(cid,"user",text,source="telegram",sender=name,status="unanswered")
+                    journal("incoming",f"{name or cid} yozdi: {trunc(text,200)}",cid)
+                    if not allowed(cid):
+                        await notify_owner(f"👤 Yangi mijoz {name} (@{getattr(sender,'username','') or '-'}):\n{trunc(text,300)}\nRuxsat: /azallow {cid}")
+                return
             if ex("INSERT OR IGNORE INTO seen VALUES(?,?)",(cid,event.id)).rowcount==0: return
             # ovoz (4-daraja)
             if event.voice or event.audio:
@@ -575,7 +629,9 @@ class App:
                 add_msg(cid,"user",f"[fayl {fname}] {trunc(content,1000)}")
                 await self.deliver(cid,await secretary_reply(cid,f"Mijoz {fname} fayl yubordi. Mazmuni:\n{content}\nIzohi: {text}",name),name); return
             if not text: return
-            add_msg(cid,"user",text)
+            log_msg(cid,"user",text,source="telegram",sender=name)
+            journal("incoming",f"{name or cid} yozdi: {trunc(text,200)}",cid)
+            asyncio.create_task(auto_memory(text,"project","mijoz suhbat"))
             await self.deliver(cid,await secretary_reply(cid,text,name),name)
         except Exception as e: log.error("handle %s",type(e).__name__)
     # ---------- tugmali panel ----------
@@ -587,98 +643,85 @@ class App:
     async def screen(self,name,arg=""):
         H=handle_command; S=self.send
         if name=="menu":
-            txt="🎛 Aizere paneli\n\n"+await H("/azstatus",S)
-            rows=[[("▶️ Yoqish","c:resume"),("⏸ Pauza","c:pause")],
-                  [("📝 Tasdiq navbati","s:pending"),("👥 Mijozlar","s:clients")],
-                  [("✅ Vazifalar","s:tasks"),("⏰ Eslatmalar","s:remind")],
-                  [("📅 Kalendar","s:calendar"),("🧠 Xotira","s:memory")],
-                  [("📊 Kunlik xulosa","c:digest"),("🔍 Qidiruv","w:search")],
-                  [("⚙️ Sozlamalar","s:settings"),("🛑 Favqulodda stop","s:stop")]]
-            return txt,rows
+            return "🎛 AZCC — Aizere Control Center\n\n"+await H("/azstatus",S),[
+              [("▶️ Yoqish","c:resume"),("⏸ Pauza","c:pause")],
+              [("📝 Tasdiq navbati","s:pending"),("👥 Mijozlar","s:clients")],
+              [("✅ Vazifalar","s:tasks"),("⏰ Eslatmalar","s:remind")],
+              [("📅 Kalendar","s:calendar"),("🧠 Xotira","s:memory")],
+              [("📊 Kunlik xulosa","c:digest"),("🔍 Qidiruv","w:search")],
+              [("⚙️ Sozlamalar","s:settings"),("🛑 Favqulodda stop","s:stop")]]
         if name=="settings":
-            rows=[[("🔐 Ruxsatlar (allowlist)","s:policy")],
-                  [("📝 Tasdiq rejimi","s:approval")],
-                  [("✍️ Promptlar","s:prompts")],
-                  [("🔑 Kalit tekshiruvi","c:keycheck"),("📊 Holat","c:status")]]
-            return "⚙️ Sozlamalar",self._back(rows)
+            return "⚙️ Sozlamalar",self._back([
+              [("🔐 Ruxsatlar (allowlist)","s:policy")],[("📝 Tasdiq rejimi","s:approval")],
+              [("✍️ Promptlar","s:prompts")],
+              [("🔑 Kalit tekshiruvi","c:keycheck"),("📊 Holat","c:status")]])
         if name=="stop":
-            return "🛑 Favqulodda to'xtatilsinmi? Aizere hech kimga javob bermaydi.",[
-                [("🛑 Ha, to'xtat","c:stop")],[("⬅️ Yo'q, qaytish","s:menu")]]
+            return "🛑 Favqulodda to'xtatilsinmi?",[[("🛑 Ha, to'xtat","c:stop")],[("⬅️ Yo'q","s:menu")]]
         if name=="approval":
             cur=state("approval_mode","smart")
-            rows=[[(("✅ " if cur==m else "")+m,f"c:approval {m}")] for m in ("auto","smart","strict","manual")]
-            return f"📝 Tasdiq rejimi (hozir: {cur})",self._back(rows,"settings")
+            return f"📝 Tasdiq rejimi (hozir: {cur})",self._back(
+              [[(("✅ " if cur==m else "")+m,f"c:approval {m}")] for m in ("auto","smart","strict","manual")],"settings")
         if name=="pending":
-            rows_db=q("SELECT * FROM pending WHERE status='pending' ORDER BY id LIMIT 10")
-            txt=await H("/azpending",S); rows=[]
+            rows_db=q("SELECT * FROM pending WHERE status='pending' ORDER BY id LIMIT 10"); rows=[]
             for r in rows_db:
                 rows.append([(f"✅ #{r['id']} yubor",f"ap:{r['id']}"),(f"❌ #{r['id']} rad et",f"rj:{r['id']}")])
             if len(rows_db)>1:
                 rows.append([("✅ Hammasini yubor","c:queue approve all"),("❌ Hammasini rad et","c:queue reject all")])
-            return "📝 Tasdiq navbati\n\n"+txt,self._back(rows)
+            return "📝 Tasdiq navbati\n\n"+await H("/azpending",S),self._back(rows)
         if name=="clients":
-            rows_db=q("SELECT * FROM clients ORDER BY last_at DESC LIMIT 15"); rows=[]
-            for r in rows_db:
-                rows.append([((r["name"] or str(r["chat_id"]))[:30],f"s:client:{r['chat_id']}")])
-            return "👥 Mijozlar" if rows else "👥 Hali mijoz yo'q.",self._back(rows)
+            rows=[[((r["name"] or str(r["chat_id"]))[:30],f"s:client:{r['chat_id']}")]
+                  for r in q("SELECT * FROM clients ORDER BY last_at DESC LIMIT 15")]
+            return ("👥 Mijozlar" if rows else "👥 Hali mijoz yo'q."),self._back(rows)
         if name=="client":
-            cid=int(arg); txt=client_card(cid) or "Topilmadi."
-            rows=[[("✅ Ruxsat ber",f"c:allow {cid}"),("🚫 Blokla",f"c:deny {cid}")],
-                  [("📄 Suhbat xulosasi",f"c:summary {cid}")]]
-            return txt,self._back(rows,"clients")
+            cid=int(arg)
+            return client_card(cid) or "Topilmadi.",self._back([
+              [("✅ Ruxsat ber",f"c:allow {cid}"),("🚫 Blokla",f"c:deny {cid}")],
+              [("📄 Suhbat xulosasi",f"c:summary {cid}")]],"clients")
         if name=="policy":
-            rows_db=q("SELECT * FROM policy ORDER BY chat_id LIMIT 20"); rows=[]
-            for r in rows_db:
-                rows.append([(f"{'✅' if r['allowed'] else '🚫'} {r['chat_id']}",f"s:client:{r['chat_id']}")])
+            rows=[[(f"{'✅' if r['allowed'] else '🚫'} {r['chat_id']}",f"s:client:{r['chat_id']}")]
+                  for r in q("SELECT * FROM policy ORDER BY chat_id LIMIT 20")]
             rows.append([("➕ ID bilan ruxsat","w:allow"),("➖ ID bilan blok","w:deny")])
             return "🔐 Ruxsatlar. O'zgartirish uchun ID ni bosing.",self._back(rows,"settings")
         if name=="tasks":
-            rows_db=q("SELECT * FROM tasks ORDER BY id DESC LIMIT 8"); rows=[[("➕ Yangi vazifa","w:task")]]
-            for r in rows_db:
+            rows=[[("➕ Yangi vazifa","w:task")]]
+            for r in q("SELECT * FROM tasks ORDER BY id DESC LIMIT 8"):
                 if r["status"] in ("pending","failed","needs_review"):
                     rows.append([(f"▶️ #{r['id']} bajar",f"c:tasks run {r['id']}"),
                                  (f"✅ #{r['id']}",f"c:tasks done {r['id']}"),
                                  (f"❌ #{r['id']}",f"c:tasks cancel {r['id']}")])
             return "✅ Vazifalar\n\n"+await H("/aztasks",S),self._back(rows)
         if name=="remind":
-            rows_db=q("SELECT * FROM reminders WHERE done=0 ORDER BY due LIMIT 10")
-            rows=[[("➕ Yangi eslatma","w:remind")]]
-            for r in rows_db: rows.append([(f"🗑 #{r['id']} o'chir",f"c:remind del {r['id']}")])
+            rows=[[("➕ Yangi eslatma","w:remind")]]+[
+              [(f"🗑 #{r['id']} o'chir",f"c:remind del {r['id']}")]
+              for r in q("SELECT * FROM reminders WHERE done=0 ORDER BY due LIMIT 10")]
             return "⏰ Eslatmalar\n\n"+await H("/azremind",S),self._back(rows)
         if name=="calendar":
-            rows_db=q("SELECT * FROM events WHERE at>=? ORDER BY at LIMIT 10",(time.time()-3600,))
-            rows=[[("➕ Yangi uchrashuv","w:event")]]
-            for r in rows_db: rows.append([(f"🗑 #{r['id']} o'chir",f"c:event del {r['id']}")])
+            rows=[[("➕ Yangi uchrashuv","w:event")]]+[
+              [(f"🗑 #{r['id']} o'chir",f"c:event del {r['id']}")]
+              for r in q("SELECT * FROM events WHERE at>=? ORDER BY at LIMIT 10",(time.time()-3600,))]
             return "📅 Kalendar\n\n"+await H("/azcalendar",S),self._back(rows)
         if name=="memory":
-            rows_db=q("SELECT * FROM memories ORDER BY id DESC LIMIT 10")
-            rows=[[("➕ Xotiraga yoz","w:memory")]]
-            for r in rows_db: rows.append([(f"🗑 #{r['id']} o'chir",f"c:memory del {r['id']}")])
+            rows=[[("➕ Xotiraga yoz","w:memory")]]+[
+              [(f"🗑 #{r['id']} o'chir",f"c:memory del {r['id']}")]
+              for r in q("SELECT * FROM memories ORDER BY id DESC LIMIT 10")]
             return "🧠 Xotira\n\n"+await H("/azmemory",S),self._back(rows)
         if name=="prompts":
-            rows=[[(sc,f"s:prompt:{sc}")] for sc in DEFAULT_PROMPTS]
-            return "✍️ Promptlar",self._back(rows,"settings")
+            return "✍️ Promptlar",self._back([[(sc,f"s:prompt:{sc}")] for sc in DEFAULT_PROMPTS],"settings")
         if name=="prompt":
-            sc=arg
-            rows=[[("✏️ Yangi variant taklif qil",f"w:prompt:{sc}")],
-                  [("↩️ Oldingi versiyaga qayt",f"c:prompt rollback {sc}")]]
-            return await H(f"/azprompt {sc}",S),self._back(rows,"prompts")
+            return await H(f"/azprompt {arg}",S),self._back([
+              [("✏️ Yangi variant taklif qil",f"w:prompt:{arg}")],
+              [("↩️ Oldingi versiyaga qayt",f"c:prompt rollback {arg}")]],"prompts")
         return await self.screen("menu")
-    WAIT_PROMPTS={
-        "task":"✍️ Vazifani yozing:",
-        "memory":"✍️ Xotiraga nima yozay?",
+    WAIT_PROMPTS={"task":"✍️ Vazifani yozing:","memory":"✍️ Xotiraga nima yozay?",
         "remind":"✍️ Eslatmani vaqt bilan yozing. Misol: ertaga 10 da mijozga yoz",
         "event":"✍️ Uchrashuvni vaqt bilan yozing. Misol: ertaga 15:00 uchrashuv",
-        "search":"🔍 Nimani qidiray?",
-        "allow":"✍️ Ruxsat beriladigan Telegram ID ni yozing:",
-        "deny":"✍️ Bloklanadigan Telegram ID ni yozing:",
-    }
+        "search":"🔍 Nimani qidiray?","allow":"✍️ Ruxsat beriladigan Telegram ID ni yozing:",
+        "deny":"✍️ Bloklanadigan Telegram ID ni yozing:"}
     def wait_command(self,wait,text):
-        if wait=="task": return f"/aztasks add {text}"
-        if wait=="memory": return f"/azmemory add {text}"
-        if wait=="remind": return f"/azremind {text}"
-        if wait=="event": return f"/azevent add {text}"
-        if wait=="search": return f"/azsearch {text}"
+        m={"task":f"/aztasks add {text}","memory":f"/azmemory add {text}",
+           "remind":f"/azremind {text}","event":f"/azevent add {text}",
+           "search":f"/azsearch {text}"}
+        if wait in m: return m[wait]
         if wait in ("allow","deny"): return f"/az{wait} {text.strip()}"
         if wait.startswith("prompt:"): return f"/azprompt propose {wait[7:]} {text}"
         return text
@@ -693,29 +736,29 @@ class App:
         if wait and text and not text.startswith("/az"):
             set_state("panel_wait","")
             out=await handle_command(self.wait_command(wait,text),self.send)
-            txt,rows=await self.screen("menu")
-            await event.respond((out+"\n\n"+txt)[:4000],buttons=self._btn(rows)); return
-        if text:
+        elif text:
             out=await handle_command(text,self.send)
-            txt,rows=await self.screen("menu")
-            await event.respond((out+"\n\n"+txt)[:4000],buttons=self._btn(rows))
+        else: return
+        txt,rows=await self.screen("menu")
+        await event.respond((out+"\n\n"+txt)[:4000],buttons=self._btn(rows))
     async def panel_cb(self,event):
         if event.sender_id!=OWNER: return
         data=event.data.decode(); await event.answer()
         kind,_,arg=data.partition(":")
         try:
             if kind=="s":
-                name,_,sub=arg.partition(":")
-                txt,rows=await self.screen(name,sub)
+                name,_,sub=arg.partition(":"); txt,rows=await self.screen(name,sub)
                 await event.edit(txt[:4000],buttons=self._btn(rows))
             elif kind=="w":
                 set_state("panel_wait",arg)
-                prompt=self.WAIT_PROMPTS.get(arg,f"✍️ {arg} prompti uchun yangi matnni yozing:")
-                await event.edit(prompt,buttons=self._btn([[("⬅️ Bekor qilish","s:menu")]]))
+                await event.edit(self.WAIT_PROMPTS.get(arg,f"✍️ {arg} prompti uchun yangi matnni yozing:"),
+                                 buttons=self._btn([[("⬅️ Bekor qilish","s:menu")]]))
             elif kind=="c":
-                out=await handle_command("/az"+arg,self.send)
-                txt,rows=await self.screen("menu")
+                out=await handle_command("/az"+arg,self.send); txt,rows=await self.screen("menu")
                 await event.edit((out+"\n\n"+txt)[:4000],buttons=self._btn(rows))
+            elif kind=="report":
+                r=deliver_report(arg)
+                await event.respond((r["content"] if r else "Tayyor hisobot yo'q.")[:4000])
             elif kind in ("ap","rj"):
                 out=await handle_command(f"/az{'approve' if kind=='ap' else 'reject'} {arg}",self.send)
                 txt,rows=await self.screen("pending")
@@ -723,7 +766,8 @@ class App:
         except Exception as e: log.error("panel_cb %s",type(e).__name__)
 
 async def main_async():
-    global app_ref
+    global app_ref, LOOP
+    LOOP=asyncio.get_running_loop()
     from telethon import TelegramClient,events
     from telethon.sessions import StringSession
     client=TelegramClient(StringSession(SESSION),API_ID,API_HASH)
@@ -746,7 +790,552 @@ async def main_async():
     log.info("Aizere ishga tushdi. Holat: %s","PAUSED" if paused() else "ACTIVE")
     await client.run_until_disconnected()
 
-# ---------- REST API (4-daraja, mobil ilova uchun) ----------
+# ---------- AZCC: Aizere Control Center qatlami ----------
+ARCHIVE_PASSWORD=g("ARCHIVE_PASSWORD")
+def _cols(t): return [r[1] for r in q(f"PRAGMA table_info({t})")]
+def _addcol(t,c,decl):
+    if c not in _cols(t): ex(f"ALTER TABLE {t} ADD COLUMN {c} {decl}")
+def init_azcc():
+    for t,c,d in [("tasks","scope","TEXT DEFAULT 'project'"),("tasks","project_id","INTEGER DEFAULT 1"),
+        ("reminders","scope","TEXT DEFAULT 'project'"),("reminders","project_id","INTEGER DEFAULT 1"),
+        ("reminders","repeat","TEXT DEFAULT ''"),("events","scope","TEXT DEFAULT 'project'"),
+        ("events","project_id","INTEGER DEFAULT 1"),("memories","scope","TEXT DEFAULT 'common'"),
+        ("memories","project_id","INTEGER DEFAULT 1"),("memories","source","TEXT DEFAULT 'manual'"),
+        ("memories","pinned","INTEGER DEFAULT 0"),("msgs","project_id","INTEGER DEFAULT 1"),
+        ("msgs","conv_id","INTEGER DEFAULT 0"),("msgs","source","TEXT DEFAULT 'telegram'"),
+        ("msgs","sender","TEXT DEFAULT ''"),("msgs","status","TEXT DEFAULT 'sent'"),
+        ("pending","project_id","INTEGER DEFAULT 1"),("pending","edited","TEXT DEFAULT ''"),
+        ("prompts","project_id","INTEGER DEFAULT 0"),("clients","summary","TEXT DEFAULT ''")]:
+        _addcol(t,c,d)
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY,name TEXT,created REAL,last_used REAL);
+    CREATE TABLE IF NOT EXISTS conversations(id INTEGER PRIMARY KEY,project_id INTEGER DEFAULT 1,
+        kind TEXT,chat_id INTEGER DEFAULT 0,title TEXT,created REAL,updated REAL);
+    CREATE TABLE IF NOT EXISTS journal(id INTEGER PRIMARY KEY,project_id INTEGER DEFAULT 1,
+        type TEXT,chat_id INTEGER DEFAULT 0,text TEXT,ts REAL);
+    CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,date TEXT,project_id INTEGER DEFAULT 1,
+        content TEXT,status TEXT DEFAULT 'ready',created REAL,delivered REAL);
+    CREATE INDEX IF NOT EXISTS idx_msgs_chat ON msgs(chat_id,project_id,id);
+    CREATE INDEX IF NOT EXISTS idx_msgs_conv ON msgs(conv_id,id);
+    CREATE INDEX IF NOT EXISTS idx_journal_ts ON journal(ts);
+    """)
+    if not one("SELECT 1 FROM projects WHERE id=1"):
+        ex("INSERT INTO projects VALUES(1,'Asosiy loyiha',?,?)",(time.time(),time.time()))
+    if not state("active_project"): set_state("active_project","1")
+    # hisobot prompti
+    DEFAULT_PROMPTS.setdefault("report","Kunlik hisobot yoz: muhim voqealar, javob kutayotganlar, xavf va kechikishlar, ertangi ustuvorlar, qaror kerak joylar. Faqat berilgan jurnal faktlariga tayan, o'ylab topma. Qisqa, aniq, siz deb yoz.")
+    if not one("SELECT 1 FROM prompts WHERE scope='report'"):
+        ex("INSERT INTO prompts(scope,version,content,status,project_id) VALUES('report',1,?,'active',0)",(DEFAULT_PROMPTS["report"],))
+def active_pid():
+    try: return int(state("active_project","1"))
+    except Exception: return 1
+def journal(type_,text,cid=0,pid=None):
+    ex("INSERT INTO journal(project_id,type,chat_id,text,ts) VALUES(?,?,?,?,?)",
+       (pid or active_pid(),type_,cid,redact(trunc(text,1000)),time.time()))
+def get_conv(kind,chat_id=0,title="",pid=None):
+    pid=pid or active_pid()
+    r=one("SELECT * FROM conversations WHERE kind=? AND chat_id=? AND project_id=? ORDER BY id LIMIT 1",(kind,chat_id,pid)) if kind!="owner_topic" else None
+    if r: return r["id"]
+    return ex("INSERT INTO conversations(project_id,kind,chat_id,title,created,updated) VALUES(?,?,?,?,?,?)",
+              (pid,kind,chat_id,title or kind,time.time(),time.time())).lastrowid
+def log_msg(cid,role,content,source="telegram",sender="",status="sent",conv_id=0):
+    if not conv_id:
+        if cid==OWNER: conv_id=get_conv("telegram_owner" if source=="telegram" else "owner_topic",OWNER,"Telegram" if source=="telegram" else "Asosiy")
+        else: conv_id=get_conv("client",cid,sender)
+    mid=ex("INSERT INTO msgs(chat_id,role,content,ts,project_id,conv_id,source,sender,status) VALUES(?,?,?,?,?,?,?,?,?)",
+        (cid,role,redact(content),time.time(),active_pid(),conv_id,source,sender,status)).lastrowid
+    ex("UPDATE conversations SET updated=? WHERE id=?",(time.time(),conv_id))
+    return mid
+def client_name(cid):
+    r=one("SELECT name,username FROM clients WHERE chat_id=?",(cid,))
+    if r and r["name"]: return r["name"]
+    if r and r["username"]: return "@"+r["username"]
+    return str(cid)
+def find_clients(query):
+    query=(query or "").strip().lower()
+    rows=q("SELECT * FROM clients ORDER BY last_at DESC")
+    if not query: return []
+    scored=[]
+    for r in rows:
+        name=(r["name"] or "").lower(); user=(r["username"] or "").lower()
+        score=0
+        if str(r["chat_id"]) in query: score=100
+        if user and user in query: score=90
+        if name and name in query: score=80
+        else:
+            words=[w for w in re.split(r"\W+",name) if len(w)>2]
+            score=max(score,sum(30 for w in words if w in query))
+        if score: scored.append((score,r))
+    return [r for _,r in sorted(scored,key=lambda x:-x[0])[:5]]
+def client_history_text(cid,n=20,pid=None):
+    rows=q("SELECT * FROM msgs WHERE chat_id=? AND project_id=? ORDER BY id DESC LIMIT ?",(cid,pid or active_pid(),n))
+    lines=[]
+    for r in reversed(rows):
+        who={"user":client_name(cid),"assistant":"Aizere","owner":OWNER_NAME}.get(r["role"],r["role"])
+        lines.append(f"[{datetime.fromtimestamp(r['ts'],TZ).strftime('%d.%m %H:%M')}] {who}: {r['content']}")
+    pend=q("SELECT * FROM pending WHERE chat_id=? AND status='pending'",(cid,))
+    for p in pend: lines.append(f"[tasdiq kutayapti, hali yuborilmadi] Aizere loyihasi: {p['edited'] or p['draft']}")
+    return "\n".join(lines)
+def recent_activity(hours=24):
+    since=time.time()-hours*3600
+    rows=q("SELECT * FROM journal WHERE ts>=? ORDER BY id DESC LIMIT 30",(since,))
+    pend=one("SELECT COUNT(*) c FROM pending WHERE status='pending'")["c"]
+    lines=[f"Tasdiq kutmoqda: {pend}"]
+    for r in reversed(rows): lines.append(f"- {datetime.fromtimestamp(r['ts'],TZ).strftime('%H:%M')} {r['type']}: {r['text'][:200]}")
+    return "\n".join(lines)
+RECALL_WORDS=("nima yozdi","nima dedi","nima degan","yozgan","degandi","suhbat","tarix","eslaysan","eslab","kim yozdi","javob berding","nima javob")
+def retrieval_context(text):
+    parts=["So'nggi faollik:\n"+recent_activity()]
+    clients=find_clients(text)
+    low=text.lower()
+    if clients and (any(w in low for w in RECALL_WORDS) or len(text)<80):
+        for c in clients[:2]:
+            hist=client_history_text(c["chat_id"])
+            parts.append(f"Mijoz {c['name'] or c['chat_id']} (@{c['username'] or '-'}) yozishmasi:\n{hist or 'Yozishma topilmadi.'}")
+    elif any(w in low for w in RECALL_WORDS):
+        # kalit so'z qidiruv
+        words=[w for w in re.split(r"\W+",low) if len(w)>3 and w not in ("nima","yozdi","dedi","qanday")]
+        for w in words[:3]:
+            rows=q("SELECT * FROM msgs WHERE content LIKE ? AND project_id=? ORDER BY id DESC LIMIT 8",("%"+w+"%",active_pid()))
+            if rows:
+                parts.append("Qidiruv natijasi '"+w+"':\n"+"\n".join(
+                    f"[{datetime.fromtimestamp(r['ts'],TZ).strftime('%d.%m %H:%M')}] {client_name(r['chat_id']) if r['chat_id']!=OWNER else 'Siz/Aizere'} ({r['role']}): {r['content'][:300]}" for r in reversed(rows)))
+                break
+    return "\n\n".join(parts)
+SENSITIVE_MEM=re.compile(r"(parol|password|token|api[_ ]?key|karta|card|cvv|otp|pin)\b",re.I)
+def save_memory(content,scope="common",source="auto",cid=0):
+    raw=content.strip()
+    if contains_secret(raw) or SENSITIVE_MEM.search(raw): return None
+    content=redact(raw)
+    if not content or len(content)<4: return None
+    pid=active_pid()
+    dup=one("SELECT id FROM memories WHERE lower(content)=lower(?) AND scope=?",(content,scope))
+    if dup: return dup["id"]
+    # o'xshash eski yozuvni yangilash: birinchi 4 so'z bir xil bo'lsa
+    key=" ".join(content.lower().split()[:4])
+    for r in q("SELECT * FROM memories WHERE scope=? ORDER BY id DESC LIMIT 100",(scope,)):
+        if " ".join(r["content"].lower().split()[:4])==key:
+            ex("UPDATE memories SET content=?,source=?,ts=? WHERE id=?",(content,source,time.time(),r["id"])); return r["id"]
+    return ex("INSERT INTO memories(content,ts,scope,project_id,source) VALUES(?,?,?,?,?)",
+              (content,time.time(),scope,pid,source)).lastrowid
+async def auto_memory(text,scope="common",source="suhbat"):
+    if contains_secret(text): return []
+    saved=[]
+    m=re.search(r"(?i)eslab qol[:\s]+(.{4,300})",text)
+    if m:
+        i=save_memory(m.group(1),scope,source)
+        if i: saved.append(i)
+        return saved
+    if len(text)<25: return []
+    try:
+        out=await ai_complete([{"role":"system","content":"Matndan uzoq muddat eslab qolishga arziydigan faktlarni ajrat: ism, odat, loyiha fakti, kelishuv. Maxfiy ma'lumot yozma. Har fakt alohida qatorda, fakt bo'lmasa YOQ deb yoz."},
+            {"role":"user","content":text[:2000]}],max_tokens=200)
+    except AIError: return []
+    if out.strip().upper().startswith("YOQ"): return []
+    for line in out.splitlines():
+        line=line.strip(" -•")
+        if len(line)>8:
+            i=save_memory(line,scope,source)
+            if i: saved.append(i)
+    if saved: journal("memory",f"{len(saved)} ta yangi xotira yozildi")
+    return saved
+def rebuild_summary(cid):
+    rows=q("SELECT role,content FROM msgs WHERE chat_id=? AND project_id=? ORDER BY id DESC LIMIT 30",(cid,active_pid()))
+    if not rows:
+        ex("UPDATE clients SET summary='',topics='' WHERE chat_id=?",(cid,)); return ""
+    text="; ".join(r["content"][:120] for r in reversed(rows) if r["role"]=="user")[:600]
+    ex("UPDATE clients SET summary=? WHERE chat_id=?",(text,cid)); return text
+# ---------- hisobot ----------
+def report_data(date_str):
+    day=datetime.strptime(date_str,"%Y-%m-%d").replace(tzinfo=TZ)
+    start=day.timestamp(); end=start+86400
+    pid=active_pid()
+    msgs=q("SELECT * FROM msgs WHERE ts>=? AND ts<? AND project_id=? ORDER BY id",(start,end,pid))
+    lines=[f"Sana: {date_str}",f"Faol loyiha: {(one('SELECT name FROM projects WHERE id=?',(pid,)) or {'name':pid})['name']}"]
+    by={}
+    for r in msgs:
+        if r["chat_id"]!=OWNER: by.setdefault(r["chat_id"],[]).append(r)
+    for cid,rs in by.items():
+        lines.append(f"\n{client_name(cid)}: {len(rs)} xabar")
+        for r in rs[-6:]: lines.append(f"  {r['role']}: {r['content'][:250]}")
+    pend=q("SELECT * FROM pending WHERE status='pending' AND project_id=?",(pid,))
+    lines.append(f"\nTasdiq kutmoqda: {len(pend)}")
+    for p in pend: lines.append(f"  {client_name(p['chat_id'])}: {p['orig'][:200]}")
+    for label,sql in [("Vazifalar","SELECT * FROM tasks WHERE status IN ('pending','running','needs_review') AND (scope='common' OR project_id=?)"),
+                      ("Eslatmalar","SELECT * FROM reminders WHERE done=0 AND (scope='common' OR project_id=?) ORDER BY due"),
+                      ("Uchrashuvlar","SELECT * FROM events WHERE at>=? AND (scope='common' OR project_id=?) ORDER BY at")]:
+        rows=q(sql,(start,pid)) if label=="Uchrashuvlar" else q(sql,(pid,))
+        lines.append(f"\n{label}:")
+        for r in rows[:15]:
+            t=r["title"] if "title" in r.keys() else r["text"]
+            lines.append(f"  [{r['scope']}] {t}")
+    mems=q("SELECT * FROM memories WHERE ts>=? AND ts<?",(start,end))
+    if mems: lines.append("\nBugun yozilgan xotiralar:\n"+"\n".join("- "+m["content"] for m in mems))
+    jr=q("SELECT * FROM journal WHERE ts>=? AND ts<? ORDER BY id",(start,end))
+    if jr: lines.append("\nJurnal:\n"+"\n".join(f"- {r['type']}: {r['text'][:200]}" for r in jr[-30:]))
+    return "\n".join(lines)
+async def build_report(date_str=None):
+    date_str=date_str or datetime.now(TZ).strftime("%Y-%m-%d")
+    existing=one("SELECT * FROM reports WHERE date=? ORDER BY id DESC",(date_str,))
+    if existing and existing["status"]=="ready": return existing
+    data=report_data(date_str)
+    try:
+        content=redact(await ai_complete([{"role":"system","content":get_prompt("global")+"\n"+get_prompt("report")},
+            {"role":"user","content":data}],max_tokens=1200))
+    except AIError:
+        content="📊 "+date_str+" hisobot\n\n"+data
+    rid=ex("INSERT INTO reports(date,project_id,content,status,created) VALUES(?,?,?,'ready',?)",
+           (date_str,active_pid(),content,time.time())).lastrowid
+    journal("report",f"{date_str} hisoboti tayyor")
+    return one("SELECT * FROM reports WHERE id=?",(rid,))
+def deliver_report(date_str=None):
+    r=one("SELECT * FROM reports WHERE status='ready'"+(" AND date=?" if date_str else "")+" ORDER BY date DESC",
+          (date_str,) if date_str else ())
+    if not r: return None
+    ex("UPDATE reports SET status='delivered',delivered=? WHERE id=?",(time.time(),r["id"]))
+    return r
+# ---------- arxiv ----------
+def _history_export(since=0,pid=None):
+    pid=pid or active_pid()
+    rows=q("SELECT * FROM msgs WHERE ts>=? AND project_id=? ORDER BY id",(since,pid))
+    out=[]
+    for r in rows:
+        who=client_name(r["chat_id"]) if r["chat_id"]!=OWNER else OWNER_NAME
+        out.append(f"[{datetime.fromtimestamp(r['ts'],TZ).strftime('%Y-%m-%d %H:%M')}] {who} ({r['role']}, {r['source']}): {r['content']}")
+    return "\n".join(out)
+def _db_snapshot_bytes():
+    import tempfile
+    fd,path=tempfile.mkstemp(suffix=".db"); os.close(fd)
+    try:
+        dst=sqlite3.connect(path)
+        with _lock: db.backup(dst)
+        dst.close(); return Path(path).read_bytes()
+    finally:
+        try: os.unlink(path)
+        except Exception: pass
+def _encrypt_bytes(data,password):
+    salt=os.urandom(16); key=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,200000,32)
+    stream=b""; counter=0
+    while len(stream)<len(data):
+        stream+=hashlib.sha256(key+salt+counter.to_bytes(4,"big")).digest(); counter+=1
+    cipher=bytes(a^b for a,b in zip(data,stream))
+    mac=hashlib.new("sha256",key+cipher).digest()
+    return b"AZCC1"+salt+mac+cipher
+def _decrypt_bytes(blob,password):
+    if not blob.startswith(b"AZCC1"): raise ValueError("format")
+    salt,mac,cipher=blob[5:21],blob[21:53],blob[53:]
+    key=hashlib.pbkdf2_hmac("sha256",password.encode(),salt,200000,32)
+    if hashlib.new("sha256",key+cipher).digest()!=mac: raise ValueError("parol xato")
+    stream=b""; counter=0
+    while len(stream)<len(cipher):
+        stream+=hashlib.sha256(key+salt+counter.to_bytes(4,"big")).digest(); counter+=1
+    return bytes(a^b for a,b in zip(cipher,stream))
+def make_archive(kind="daily"):
+    now=datetime.now(TZ)
+    since={"daily":now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp(),
+           "weekly":time.time()-7*86400,
+           "monthly":now.replace(day=1,hour=0,minute=0,second=0,microsecond=0).timestamp(),
+           "all":0}.get(kind,0)
+    label={"daily":now.strftime("%Y-%m-%d")+"_kunlik","weekly":now.strftime("%Y-%m-%d")+"_haftalik",
+           "monthly":now.strftime("%Y-%m")+"_oylik","all":now.strftime("%Y-%m-%d")+"_barcha-xotiralar"}.get(kind,kind)
+    files={}
+    if kind=="all":
+        for p in q("SELECT * FROM projects"):
+            files[f"{p['name']}/tarix.txt"]=_history_export(0,p["id"]).encode()
+    else:
+        files["tarix.txt"]=_history_export(since).encode()
+    files["aizere.db"]=_db_snapshot_bytes()
+    files["manifest.json"]=json.dumps({"kind":kind,"created":now.isoformat(),"project":active_pid(),
+        "app":"AZCC Aizere Control Center"},ensure_ascii=False,indent=2).encode()
+    buf=io.BytesIO()
+    password=ARCHIVE_PASSWORD
+    try:
+        import pyzipper
+        with pyzipper.AESZipFile(buf,"w",compression=pyzipper.ZIP_DEFLATED,encryption=pyzipper.WZ_AES) as z:
+            if password: z.setpassword(password.encode())
+            for name,data in files.items(): z.writestr(name,data)
+        return f"AZCC_{label}.zip",buf.getvalue()
+    except ImportError:
+        with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as z:
+            for name,data in files.items(): z.writestr(name,data)
+        raw=buf.getvalue()
+        if password: return f"AZCC_{label}.zip.enc",_encrypt_bytes(raw,password)
+        return f"AZCC_{label}.zip",raw
+async def send_archive(kind="daily"):
+    name,data=make_archive(kind)
+    if app_ref and app_ref.panel:
+        await app_ref.panel.send_file(OWNER,file=io.BytesIO(data),caption=f"🗄 AZCC arxiv: {name}",
+                                      attributes=None,force_document=True)
+        journal("archive",f"{kind} arxiv botga yuborildi: {name}")
+        set_state("last_archive",f"{kind} {datetime.now(TZ).strftime('%d.%m %H:%M')}")
+        return name
+    raise RuntimeError("panel bot yo'q")
+def import_archive(data,password):
+    if data.startswith(b"AZCC1"): data=_decrypt_bytes(data,password or ARCHIVE_PASSWORD)
+    z=zipfile.ZipFile(io.BytesIO(data))
+    names=z.namelist()
+    # loyiha paketi JSON bo'lsa
+    if "project.json" in names:
+        pack=json.loads(z.read("project.json").decode())
+        return import_project_pack(pack)
+    raise ValueError("arxivda loyiha paketi topilmadi")
+def export_project_pack(pid):
+    pack={"project":dict(one("SELECT * FROM projects WHERE id=?",(pid,)) or {}),
+          "msgs":[dict(r) for r in q("SELECT * FROM msgs WHERE project_id=?",(pid,))],
+          "tasks":[dict(r) for r in q("SELECT * FROM tasks WHERE project_id=? AND scope='project'",(pid,))],
+          "memories":[dict(r) for r in q("SELECT * FROM memories WHERE project_id=? AND scope='project'",(pid,))],
+          "history":_history_export(0,pid)}
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as z:
+        z.writestr("project.json",json.dumps(pack,ensure_ascii=False))
+        z.writestr("tarix.txt",pack["history"])
+    raw=buf.getvalue()
+    if ARCHIVE_PASSWORD: return _encrypt_bytes(raw,ARCHIVE_PASSWORD)
+    return raw
+def import_project_pack(pack):
+    name=(pack.get("project") or {}).get("name") or "Import loyiha"
+    pid=ex("INSERT INTO projects(name,created,last_used) VALUES(?,?,?)",(name+" (import)",time.time(),time.time())).lastrowid
+    for r in pack.get("msgs",[]):
+        ex("INSERT INTO msgs(chat_id,role,content,ts,project_id,source,sender,status) VALUES(?,?,?,?,?,?,?,?)",
+           (r.get("chat_id",0),r.get("role","user"),r.get("content",""),r.get("ts",time.time()),pid,
+            r.get("source","import"),r.get("sender",""),r.get("status","sent")))
+    for r in pack.get("tasks",[]):
+        ex("INSERT INTO tasks(title,detail,status,due,result,ts,scope,project_id) VALUES(?,?,?,?,?,?, 'project',?)",
+           (r.get("title",""),r.get("detail",""),r.get("status","pending"),r.get("due"),r.get("result"),r.get("ts",time.time()),pid))
+    for r in pack.get("memories",[]):
+        ex("INSERT INTO memories(content,ts,scope,project_id,source) VALUES(?,?,'project',?,'import')",
+           (r.get("content",""),r.get("ts",time.time()),pid))
+    journal("project",f"Loyiha import qilindi: {name}",pid=pid)
+    return pid
+init_azcc()
+
+def azcc_panel_data():
+    pid=active_pid()
+    def rows(sql,p=()): return [dict(r) for r in q(sql,p)]
+    data={
+      "app":"AZCC","paused":paused(),"approval":state("approval_mode","smart"),
+      "model":MODEL,"vision":VISION_MODEL,"active_project":pid,
+      "projects":rows("SELECT * FROM projects ORDER BY last_used DESC"),
+      "pending":[{**dict(r),"name":client_name(r["chat_id"])} for r in q(
+          "SELECT * FROM pending WHERE status='pending' AND project_id=? ORDER BY id",(pid,))],
+      "clients":[{**dict(r),"allowed":allowed(r["chat_id"]),
+                  "last_msg":(one("SELECT content FROM msgs WHERE chat_id=? AND project_id=? ORDER BY id DESC",(r["chat_id"],pid)) or {"content":""})["content"][:120]}
+                 for r in q("SELECT * FROM clients ORDER BY last_at DESC LIMIT 50")],
+      "policy":rows("SELECT * FROM policy ORDER BY chat_id"),
+      "tasks":rows("SELECT * FROM tasks WHERE scope='common' OR project_id=? ORDER BY id DESC LIMIT 50",(pid,)),
+      "reminders":rows("SELECT * FROM reminders WHERE done=0 AND (scope='common' OR project_id=?) ORDER BY due",(pid,)),
+      "events":rows("SELECT * FROM events WHERE at>=? AND (scope='common' OR project_id=?) ORDER BY at",(time.time()-3600,pid)),
+      "memories":rows("SELECT * FROM memories WHERE scope='common' OR project_id=? ORDER BY pinned DESC,id DESC LIMIT 80",(pid,)),
+      "prompts":{sc:get_prompt(sc) for sc in DEFAULT_PROMPTS},
+      "prompt_versions":rows("SELECT scope,version,status,project_id FROM prompts ORDER BY scope,version DESC"),
+      "conversations":rows("""SELECT c.*,(SELECT content FROM msgs WHERE conv_id=c.id ORDER BY id DESC LIMIT 1) last_msg,
+          (SELECT COUNT(*) FROM msgs WHERE conv_id=c.id) cnt FROM conversations c
+          WHERE c.project_id=? ORDER BY c.updated DESC LIMIT 80""",(pid,)),
+      "reports":rows("SELECT id,date,project_id,status,created FROM reports ORDER BY date DESC LIMIT 30"),
+      "report_ready":[dict(r) for r in q("SELECT id,date FROM reports WHERE status='ready' ORDER BY date")],
+      "journal":rows("SELECT * FROM journal ORDER BY id DESC LIMIT 50"),
+      "stats":{"msgs":one("SELECT COUNT(*) c FROM msgs WHERE project_id=?",(pid,))["c"],
+               "clients":one("SELECT COUNT(*) c FROM clients")["c"],
+               "pending":one("SELECT COUNT(*) c FROM pending WHERE status='pending'")["c"],
+               "db_kb":int(Path(DB_PATH).stat().st_size/1024) if Path(DB_PATH).exists() else 0,
+               "last_archive":state("last_archive","")},
+      "digest":digest() or "",
+      "inactive_reminders":one("SELECT COUNT(*) c FROM reminders WHERE done=0 AND scope='project' AND project_id!=?",(pid,))["c"],
+    }
+    return data
+async def azcc_action(d,send):
+    act=d.get("action",""); pid=active_pid()
+    def ts_of(v):
+        if not v: return None
+        try: return datetime.fromisoformat(v).replace(tzinfo=TZ).timestamp()
+        except Exception: return None
+    if act=="approve_edit":
+        r=one("SELECT * FROM pending WHERE id=? AND status='pending'",(d["id"],))
+        if not r: return {"error":"topilmadi"}
+        text=(d.get("text") or r["edited"] or r["draft"]).strip()
+        if not allowed(r["chat_id"]): return {"error":"ruxsat yo'q"}
+        await send(r["chat_id"],text)
+        ex("UPDATE pending SET status='sent',edited=? WHERE id=?",(text,r["id"]))
+        log_msg(r["chat_id"],"assistant",text,source="azcc",sender="Aizere")
+        journal("approve",f"{client_name(r['chat_id'])} ga javob yuborildi",r["chat_id"])
+        return {"ok":True}
+    if act=="direct_reply":
+        cid=int(d["chat_id"]); text=d["text"].strip()
+        await send(cid,text)
+        log_msg(cid,"owner",text,source="azcc",sender=OWNER_NAME)
+        ex("UPDATE pending SET status='superseded' WHERE chat_id=? AND status='pending'",(cid,))
+        journal("direct",f"{client_name(cid)} ga o'zingiz yozdingiz",cid)
+        return {"ok":True}
+    if act=="reject":
+        ex("UPDATE pending SET status='rejected' WHERE id=?",(d["id"],)); return {"ok":True}
+    if act=="save_draft_edit":
+        ex("UPDATE pending SET edited=? WHERE id=?",(d.get("text",""),d["id"])); return {"ok":True}
+    if act in ("allow","deny"):
+        cid=int(d["chat_id"])
+        ex("INSERT INTO policy VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET allowed=excluded.allowed",
+           (cid,1 if act=="allow" else 0))
+        journal("policy",f"{client_name(cid)} {'ruxsat oldi' if act=='allow' else 'bloklandi'}",cid)
+        return {"ok":True}
+    if act=="task_add":
+        scope=d.get("scope","project")
+        i=ex("INSERT INTO tasks(title,detail,status,due,ts,scope,project_id) VALUES(?,?,'pending',?,?,?,?)",
+             (d["title"],d.get("detail",""),ts_of(d.get("due")),time.time(),scope,pid)).lastrowid
+        return {"ok":True,"id":i}
+    if act=="task_status":
+        ex("UPDATE tasks SET status=? WHERE id=?",(d["status"],d["id"])); return {"ok":True}
+    if act=="task_run": return {"ok":True,"reply":await run_task(int(d["id"]))}
+    if act=="convert":
+        table={"task":"tasks","reminder":"reminders","event":"events","memory":"memories"}[d["kind"]]
+        ex(f"UPDATE {table} SET scope=?,project_id=? WHERE id=?",(d["scope"],pid,d["id"])); return {"ok":True}
+    if act=="reminder_add":
+        due=ts_of(d.get("due")) or (parse_when(d["text"]).timestamp() if parse_when(d["text"]) else None)
+        if not due: return {"error":"vaqt yo'q"}
+        i=ex("INSERT INTO reminders(text,due,scope,project_id,repeat) VALUES(?,?,?,?,?)",
+             (d["text"],due,d.get("scope","project"),pid,d.get("repeat",""))).lastrowid
+        return {"ok":True,"id":i}
+    if act=="reminder_del": ex("DELETE FROM reminders WHERE id=?",(d["id"],)); return {"ok":True}
+    if act=="event_add":
+        at=ts_of(d.get("at")) or (parse_when(d["title"]).timestamp() if parse_when(d["title"]) else None)
+        if not at: return {"error":"vaqt yo'q"}
+        i=ex("INSERT INTO events(title,at,scope,project_id) VALUES(?,?,?,?)",
+             (d["title"],at,d.get("scope","project"),pid)).lastrowid
+        return {"ok":True,"id":i}
+    if act=="event_del": ex("DELETE FROM events WHERE id=?",(d["id"],)); return {"ok":True}
+    if act=="memory_add":
+        i=save_memory(d["content"],d.get("scope","common"),"manual")
+        return {"ok":bool(i),"id":i}
+    if act=="memory_edit":
+        if contains_secret(d["content"]): return {"error":"maxfiy"}
+        ex("UPDATE memories SET content=? WHERE id=?",(redact(d["content"]),d["id"])); return {"ok":True}
+    if act=="memory_del": ex("DELETE FROM memories WHERE id=?",(d["id"],)); return {"ok":True}
+    if act=="memory_pin":
+        ex("UPDATE memories SET pinned=1-pinned WHERE id=?",(d["id"],)); return {"ok":True}
+    if act=="prompt_save":
+        sc=d["scope"]; content=d["content"].strip()
+        if not content: return {"error":"bo'sh prompt"}
+        if contains_secret(content): return {"error":"secret bor"}
+        ppid=pid if sc in ("secretary","tasks") else 0
+        v=(one("SELECT COALESCE(MAX(version),0) m FROM prompts WHERE scope=?",(sc,))["m"])+1
+        ex("UPDATE prompts SET status='superseded' WHERE scope=? AND status='active'",(sc,))
+        ex("INSERT INTO prompts(scope,version,content,status,project_id) VALUES(?,?,?,'active',?)",(sc,v,content,ppid))
+        journal("prompt",f"{sc} prompti yangilandi v{v}")
+        return {"ok":True,"version":v}
+    if act=="prompt_rollback":
+        sc=d["scope"]
+        r=one("SELECT MAX(version) m FROM prompts WHERE scope=? AND status='superseded'",(sc,))
+        if not r or not r["m"]: return {"error":"oldingi versiya yo'q"}
+        ex("UPDATE prompts SET status='superseded' WHERE scope=? AND status='active'",(sc,))
+        ex("UPDATE prompts SET status='active' WHERE scope=? AND version=?",(sc,r["m"]))
+        return {"ok":True,"version":r["m"]}
+    if act=="prompt_test":
+        sc=d.get("scope","secretary"); draft=d.get("content") or get_prompt(sc)
+        sample=d.get("sample","Salom, narxi qancha?")
+        async def one_test(prompt):
+            return redact(await ai_complete([{"role":"system","content":get_prompt("global")+"\n"+prompt},
+                {"role":"user","content":sample}],max_tokens=500))
+        try:
+            new=await one_test(draft); old=await one_test(get_prompt(sc))
+        except AIError as e: return {"error":e.kind}
+        return {"ok":True,"new":new,"old":old}
+    if act=="conversation_create":
+        i=ex("INSERT INTO conversations(project_id,kind,chat_id,title,created,updated) VALUES(?,'owner_topic',?,?,?,?)",
+             (pid,OWNER,d.get("title") or "Yangi mavzu",time.time(),time.time())).lastrowid
+        return {"ok":True,"id":i}
+    if act=="conversation_messages":
+        return {"ok":True,"messages":[dict(r) for r in q("SELECT * FROM msgs WHERE conv_id=? ORDER BY id LIMIT 300",(d["id"],))]}
+    if act=="client_messages":
+        return {"ok":True,"messages":[dict(r) for r in q(
+            "SELECT * FROM msgs WHERE chat_id=? AND project_id=? ORDER BY id LIMIT 300",(int(d["chat_id"]),pid))]}
+    if act=="history_search":
+        term="%"+d.get("q","")+"%"
+        return {"ok":True,"messages":[dict(r) for r in q(
+            "SELECT * FROM msgs WHERE content LIKE ? AND project_id=? ORDER BY id DESC LIMIT 100",(term,pid))]}
+    if act=="history_delete":
+        ids=d.get("conv_ids") or []
+        affected=set()
+        for cid_ in ids:
+            for r in q("SELECT DISTINCT chat_id FROM msgs WHERE conv_id=?",(cid_,)): affected.add(r["chat_id"])
+            ex("DELETE FROM msgs WHERE conv_id=?",(cid_,))
+            ex("DELETE FROM conversations WHERE id=?",(cid_,))
+        for c in affected:
+            if c!=OWNER: rebuild_summary(c)
+        journal("delete",f"{len(ids)} suhbat butunlay o'chirildi")
+        return {"ok":True}
+    if act=="chat":
+        conv_id=int(d.get("conv_id") or 0)
+        if not conv_id:
+            conv_id=ex("INSERT INTO conversations(project_id,kind,chat_id,title,created,updated) VALUES(?,'owner_topic',?,?,?,?)",
+                       (pid,OWNER,d["text"][:40],time.time(),time.time())).lastrowid
+        reply=await handle_command(d["text"],send,conv_id=conv_id,source="azcc")
+        return {"ok":True,"reply":reply,"conv_id":conv_id}
+    if act=="project_create":
+        i=ex("INSERT INTO projects(name,created,last_used) VALUES(?,?,?)",(d["name"],time.time(),time.time())).lastrowid
+        return {"ok":True,"id":i}
+    if act=="project_switch":
+        p=one("SELECT * FROM projects WHERE id=?",(d["id"],))
+        if not p: return {"error":"topilmadi"}
+        set_state("active_project",str(p["id"]))
+        ex("UPDATE projects SET last_used=? WHERE id=?",(time.time(),p["id"]))
+        journal("project",f"Faol loyiha: {p['name']}",pid=p["id"])
+        return {"ok":True}
+    if act=="project_rename":
+        ex("UPDATE projects SET name=? WHERE id=?",(d["name"],d["id"])); return {"ok":True}
+    if act=="project_delete":
+        if int(d["id"])==pid: return {"error":"faol bazani o'chirib bo'lmaydi"}
+        for t in ("msgs","tasks","reminders","events","memories","pending","conversations","journal"):
+            ex(f"DELETE FROM {t} WHERE project_id=?",(d["id"],))
+        ex("DELETE FROM projects WHERE id=?",(d["id"],)); return {"ok":True}
+    if act=="archive_send":
+        try: return {"ok":True,"file":await send_archive(d.get("kind","daily"))}
+        except Exception as e: return {"error":str(e)}
+    if act=="report_build":
+        r=await build_report(d.get("date")); return {"ok":True,"date":r["date"]}
+    if act=="report_deliver":
+        r=deliver_report(d.get("date"))
+        return {"ok":bool(r),"reply":r["content"] if r else "Tayyor hisobot yo'q."}
+    if act=="report_get":
+        r=one("SELECT * FROM reports WHERE id=?",(d["id"],))
+        return {"ok":bool(r),"content":r["content"] if r else ""}
+    if act=="settings":
+        if d.get("approval") in ("auto","smart","strict","manual"): set_state("approval_mode",d["approval"])
+        return {"ok":True}
+    return {"error":"noma'lum action"}
+def run_action_sync(d):
+    if LOOP and app_ref:
+        return asyncio.run_coroutine_threadsafe(azcc_action(d,app_ref.send),LOOP).result(timeout=180)
+    async def _send(cid,text): raise RuntimeError("Telegram ulanmagan")
+    return asyncio.run(azcc_action(d,_send))
+
+# ---------- Web UI + REST API ----------
+LOOP=None
+def _fmt_ts(ts):
+    try: return datetime.fromtimestamp(ts,TZ).strftime("%d.%m %H:%M")
+    except Exception: return ""
+def _old_panel_data():
+    return {
+      "paused":paused(),"approval":state("approval_mode","smart"),
+      "model":MODEL,"vision":VISION_MODEL,
+      "pending":[dict(r) for r in q("SELECT id,chat_id,orig,draft,reason FROM pending WHERE status='pending' ORDER BY id")],
+      "clients":[{"chat_id":r["chat_id"],"name":r["name"],"username":r["username"],"cnt":r["cnt"],
+                  "last":_fmt_ts(r["last_at"]),"card":client_card(r["chat_id"])}
+                 for r in q("SELECT * FROM clients ORDER BY last_at DESC LIMIT 30")],
+      "policy":[dict(r) for r in q("SELECT * FROM policy ORDER BY chat_id")],
+      "tasks":[dict(r) for r in q("SELECT id,title,status,result FROM tasks ORDER BY id DESC LIMIT 30")],
+      "reminders":[{"id":r["id"],"text":r["text"],"due":_fmt_ts(r["due"])}
+                   for r in q("SELECT * FROM reminders WHERE done=0 ORDER BY due")],
+      "events":[{"id":r["id"],"title":r["title"],"at":_fmt_ts(r["at"])}
+                for r in q("SELECT * FROM events WHERE at>=? ORDER BY at",(time.time()-3600,))],
+      "memories":[dict(r) for r in q("SELECT id,content FROM memories ORDER BY id DESC LIMIT 30")],
+      "prompts":{sc:get_prompt(sc) for sc in DEFAULT_PROMPTS},
+      "digest":digest() or "",
+    }
+def panel_data(): return azcc_panel_data()
+def run_command_sync(cmd):
+    if LOOP and app_ref:
+        fut=asyncio.run_coroutine_threadsafe(handle_command(cmd,app_ref.send),LOOP)
+        return fut.result(timeout=180)
+    async def _send(cid,text): pass
+    return asyncio.run(handle_command(cmd,_send))
 _started=False; _slock=threading.Lock()
 def _start():
     global _started
@@ -762,25 +1351,265 @@ def app(environ,start_response):
     def reply(code,obj):
         body=json.dumps(obj,ensure_ascii=False).encode()
         start_response(code,[("Content-Type","application/json; charset=utf-8")]); return [body]
+    if path in ("/ui","/ui/"):
+        body=WEB_UI.encode()
+        start_response("200 OK",[("Content-Type","text/html; charset=utf-8"),
+                                 ("Content-Length",str(len(body)))]); return [body]
     if path.startswith("/api/"):
-        if not API_TOKEN: return reply("403 Forbidden",{"error":"API o'chiq"})
-        if environ.get("HTTP_AUTHORIZATION")!=f"Bearer {API_TOKEN}":
+        if not API_TOKEN: return reply("403 Forbidden",{"error":"API o'chiq. Render env ga API_TOKEN qo'ying."})
+        if environ.get("HTTP_AUTHORIZATION")!=f"Bearer {API_TOKEN}" and environ.get("HTTP_X_API_TOKEN")!=API_TOKEN:
             return reply("401 Unauthorized",{"error":"token xato"})
-        if path=="/api/status":
-            return reply("200 OK",{"paused":paused(),"model":MODEL,
-                "pending":one("SELECT COUNT(*) c FROM pending WHERE status='pending'")["c"]})
-        if path=="/api/tasks":
-            return reply("200 OK",{"tasks":[dict(r) for r in q("SELECT id,title,status FROM tasks ORDER BY id DESC LIMIT 50")]})
-        if path=="/api/chat" and environ.get("REQUEST_METHOD")=="POST":
-            try:
+        try:
+            if path=="/api/panel": return reply("200 OK",panel_data())
+            if path=="/api/status":
+                return reply("200 OK",{"paused":paused(),"model":MODEL,
+                    "pending":one("SELECT COUNT(*) c FROM pending WHERE status='pending'")["c"]})
+            if path=="/api/tasks":
+                return reply("200 OK",{"tasks":[dict(r) for r in q("SELECT id,title,status FROM tasks ORDER BY id DESC LIMIT 50")]})
+            if path=="/api/azcc/action" and environ.get("REQUEST_METHOD")=="POST":
                 n=int(environ.get("CONTENT_LENGTH") or 0)
                 data=json.loads(environ["wsgi.input"].read(n) or b"{}")
-                out=asyncio.run(ai_complete([{"role":"system","content":get_prompt("global")},
-                    {"role":"user","content":str(data.get("text",""))[:4000]}],max_tokens=700))
-                return reply("200 OK",{"reply":redact(out)})
-            except Exception as e: return reply("500 Internal Server Error",{"error":type(e).__name__})
+                return reply("200 OK",run_action_sync(data))
+            if path in ("/api/command","/api/chat") and environ.get("REQUEST_METHOD")=="POST":
+                n=int(environ.get("CONTENT_LENGTH") or 0)
+                data=json.loads(environ["wsgi.input"].read(n) or b"{}")
+                cmd=str(data.get("command") or data.get("text") or "")[:6000]
+                if not cmd.strip(): return reply("400 Bad Request",{"error":"bo'sh"})
+                return reply("200 OK",{"reply":run_command_sync(cmd)})
+        except Exception as e:
+            log.error("api %s",type(e).__name__)
+            return reply("500 Internal Server Error",{"error":type(e).__name__})
         return reply("404 Not Found",{"error":"yo'q"})
     start_response("200 OK",[("Content-Type","text/plain")]); return [b"Aizere ishlayapti"]
+
+WEB_UI=r"""<!doctype html><html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AZCC — Aizere Control Center</title>
+<style>
+:root{--bg:#07111f;--card:#0d1d33;--line:#1c3555;--txt:#e8f2ff;--mut:#8fb0d6;--cy:#22d3ee;--gr:#34d399;--rd:#f87171;--am:#fbbf24}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:var(--bg);color:var(--txt)}
+header{display:flex;align-items:center;gap:12px;padding:14px 18px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+.logo{width:38px;height:38px;border-radius:50%;border:3px solid var(--cy);display:grid;place-items:center;color:var(--cy);font-weight:800;box-shadow:0 0 18px #22d3ee66}
+h1{font-size:18px;margin:0}h1 small{display:block;color:var(--mut);font-weight:400;font-size:12px}
+.pill{margin-left:auto;padding:6px 12px;border-radius:99px;border:1px solid var(--line);font-size:13px}
+.on{color:var(--gr)}.off{color:var(--am)}
+nav{display:flex;gap:6px;overflow-x:auto;padding:10px 14px;border-bottom:1px solid var(--line)}
+nav button{background:none;border:1px solid transparent;color:var(--mut);padding:8px 12px;border-radius:10px;cursor:pointer;white-space:nowrap;font-size:14px}
+nav button.act{color:var(--txt);border-color:var(--cy);background:#0e2a44}
+main{padding:16px;max-width:1100px;margin:auto;padding-bottom:90px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.big{font-size:30px;font-weight:800}.mut{color:var(--mut);font-size:13px}
+button.b{background:#123a5f;color:var(--txt);border:1px solid var(--cy);padding:9px 14px;border-radius:10px;cursor:pointer;margin:3px}
+button.g{background:#0b3d2e;border-color:var(--gr)}button.r{background:#3d0b14;border-color:var(--rd)}
+input,textarea,select{width:100%;background:#081627;color:var(--txt);border:1px solid var(--line);border-radius:10px;padding:10px;margin:5px 0;font:inherit}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1}
+.badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;border:1px solid var(--line);color:var(--mut)}
+.badge.common{color:var(--cy);border-color:var(--cy)}.badge.project{color:var(--am);border-color:var(--am)}
+.light{background:#f6f8fc;color:#12233d;border-radius:14px;padding:16px}
+.light input,.light textarea,.light select{background:#fff;color:#12233d;border-color:#cbd8ea}
+.light .card{background:#fff;border-color:#dbe5f2;color:#12233d}.light .mut{color:#5a718f}
+.msg{max-width:85%;padding:10px 13px;border-radius:14px;margin:7px 0;white-space:pre-wrap;word-break:break-word}
+.me{margin-left:auto;background:#155e86}.ai{background:#132c4a}.cl{background:#233148}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#0e2a44;border:1px solid var(--cy);padding:11px 18px;border-radius:12px;display:none;z-index:9}
+.tab{display:none}.tab.act{display:block}
+@media(max-width:640px){main{padding:12px}.msg{max-width:94%}}
+</style></head><body>
+<header><div class="logo">A</div><h1>AZCC<small>Aizere Control Center</small></h1>
+<span class="pill" id="status">...</span></header>
+<nav id="nav"></nav>
+<main id="main"></main><div id="toast"></div>
+<script>
+let D=null,tab="home",convId=0,chatMsgs=[];
+const TABS=[["home","🏠 Bosh"],["chat","💬 Chat"],["pending","📝 Tasdiq"],["clients","👥 Mijozlar"],
+["work","✅ Ishlar"],["history","🕘 Tarix"],["prompts","✍️ Promptlar"],["memory","🧠 Xotira"],
+["baza","🗄 Baza"],["settings","⚙️ Sozlamalar"]];
+const $=s=>document.querySelector(s),esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt=ts=>ts?new Date(ts*1000).toLocaleString("uz",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):"";
+function toast(t){let e=$("#toast");e.textContent=t;e.style.display="block";setTimeout(()=>e.style.display="none",2600)}
+async function api(path,body){let r=await fetch(path,{method:body?"POST":"GET",
+ headers:{"Content-Type":"application/json","X-API-Token":localStorage.azcc_token||""},
+ body:body?JSON.stringify(body):undefined});
+ if(r.status===401){let t=prompt("AZCC token:");if(t){localStorage.azcc_token=t;return api(path,body)}}
+ return r.json()}
+async function act(d){let r=await api("/api/azcc/action",d);if(r.error)toast("❌ "+r.error);else toast("✅ Tayyor");await load();return r}
+async function cmd(c){let r=await api("/api/command",{command:c});toast((r.reply||"").slice(0,120));await load();return r}
+async function load(){D=await api("/api/panel");render()}
+function nav(){$("#nav").innerHTML=TABS.map(([k,l])=>
+ `<button class="${tab===k?"act":""}" onclick="tab='${k}';render()">${l}${k==="pending"&&D.pending.length?" ("+D.pending.length+")":""}</button>`).join("");
+ $("#status").innerHTML=D.paused?'<span class="off">⏸ PAUSED</span>':'<span class="on">▶️ ACTIVE</span>'}
+function scopeBadge(s){return `<span class="badge ${s}">${s==="common"?"Umumiy":"Loyiha"}</span>`}
+function render(){if(!D)return;nav();let m=$("#main");
+ if(tab==="home")m.innerHTML=home();else if(tab==="chat")m.innerHTML=chat();
+ else if(tab==="pending")m.innerHTML=pending();else if(tab==="clients")m.innerHTML=clients();
+ else if(tab==="work")m.innerHTML=work();else if(tab==="history")m.innerHTML=history();
+ else if(tab==="prompts")m.innerHTML=prompts();else if(tab==="memory")m.innerHTML=memory();
+ else if(tab==="baza")m.innerHTML=baza();else m.innerHTML=settings()}
+function home(){let rep=D.report_ready.map(r=>`<div class="card">📊 <b>${esc(r.date)} sana uchun hisobot tayyor.</b>
+ <button class="b g" onclick="deliverReport('${r.date}')">Hisobotni beraver</button></div>`).join("");
+ return rep+`<div class="grid">
+ <div class="card"><div class="big">${D.pending.length}</div><div class="mut">Tasdiq kutmoqda</div></div>
+ <div class="card"><div class="big">${D.stats.clients}</div><div class="mut">Mijozlar</div></div>
+ <div class="card"><div class="big">${D.tasks.filter(t=>t.status==="pending").length}</div><div class="mut">Ochiq vazifa</div></div>
+ <div class="card"><div class="big">${D.stats.msgs}</div><div class="mut">Xabarlar (faol loyiha)</div></div></div>
+ <div class="card"><b>Tez harakatlar</b><br>
+ <button class="b" onclick="cmd('/azresume')">▶️ Yoqish</button>
+ <button class="b" onclick="cmd('/azpause')">⏸ Pauza</button>
+ <button class="b" onclick="tab='chat';render()">💬 Chat</button>
+ <button class="b" onclick="tab='clients';render()">➕ ID bilan ruxsat</button>
+ <button class="b" onclick="act({action:'archive_send',kind:'daily'})">🗄 Kunlik arxiv botga</button></div>
+ ${D.inactive_reminders?`<div class="card">⚠️ Faol bo'lmagan bazada ${D.inactive_reminders} ta eslatma bor.</div>`:""}
+ <div class="card"><b>Faol loyiha:</b> ${esc((D.projects.find(p=>p.id===D.active_project)||{}).name||"")}
+ <div class="mut">Oxirgi arxiv: ${esc(D.stats.last_archive||"yo'q")} · Baza: ${D.stats.db_kb} KB</div></div>
+ <div class="card"><b>So'nggi voqealar</b>${D.journal.slice(0,12).map(j=>
+  `<div class="mut">${fmt(j.ts)} · ${esc(j.type)}: ${esc(j.text)}</div>`).join("")||'<div class="mut">Hali yo\'q</div>'}</div>`}
+async function deliverReport(date){let r=await act({action:"report_deliver",date});
+ if(r.reply)alert(r.reply)}
+function chat(){let convs=D.conversations.map(c=>`<div class="card" onclick="openConv(${c.id})" style="cursor:pointer">
+ <span class="badge">${esc(c.kind)}</span> <b>${esc(c.title||"Suhbat")}</b>
+ <div class="mut">${esc((c.last_msg||"").slice(0,90))} · ${c.cnt} xabar</div></div>`).join("");
+ return `<div class="row"><input id="newTopic" placeholder="Yangi mavzu nomi">
+ <button class="b" onclick="act({action:'conversation_create',title:document.getElementById('newTopic').value})">➕ Mavzu</button></div>
+ <div id="chatBox">${chatMsgs.map(x=>`<div class="msg ${x.role==="user"?"me":"ai"}">${esc(x.content)}</div>`).join("")}</div>
+ <textarea id="chatIn" rows="3" placeholder="Aizere ga yozing... Masalan: Vince do'koni nima yozdi?"></textarea>
+ <button class="b g" onclick="sendChat()">Yuborish</button>
+ <h3>Suhbatlar</h3>${convs||'<div class="mut">Hali suhbat yo\'q</div>'}`}
+async function openConv(id){convId=id;let r=await api("/api/azcc/action",{action:"conversation_messages",id});
+ chatMsgs=r.messages||[];tab="chat";render();window.scrollTo(0,0)}
+async function sendChat(){let t=$("#chatIn").value.trim();if(!t)return;
+ chatMsgs.push({role:"user",content:t});render();
+ let r=await api("/api/azcc/action",{action:"chat",text:t,conv_id:convId});
+ convId=r.conv_id||convId;chatMsgs.push({role:"assistant",content:r.reply||r.error||""});await load()}
+function pending(){if(!D.pending.length)return '<div class="card">📝 Tasdiq navbati bo\'sh.</div>';
+ return D.pending.map(p=>`<div class="card"><b>${esc(p.name)}</b> <span class="badge">${esc(p.reason)}</span>
+ <div class="msg cl">${esc(p.orig)}</div>
+ <label class="mut">Aizere javobi (tahrirlanadi)</label>
+ <textarea id="draft${p.id}" rows="4">${esc(p.edited||p.draft)}</textarea>
+ <button class="b g" onclick="act({action:'approve_edit',id:${p.id},text:document.getElementById('draft${p.id}').value})">✅ Yuborish</button>
+ <button class="b" onclick="act({action:'save_draft_edit',id:${p.id},text:document.getElementById('draft${p.id}').value})">💾 Saqlab qo'yish</button>
+ <button class="b r" onclick="act({action:'reject',id:${p.id}})">❌ Rad etish</button>
+ <label class="mut">O'zim yozaman</label>
+ <textarea id="own${p.id}" rows="2" placeholder="O'zingizning xabaringiz"></textarea>
+ <button class="b" onclick="act({action:'direct_reply',chat_id:${p.chat_id},text:document.getElementById('own${p.id}').value})">✍️ O'zim yuboraman</button>
+ </div>`).join("")}
+function clients(){return `<div class="card"><b>ID bilan ruxsat</b><div class="row">
+ <input id="allowId" placeholder="Telegram ID" inputmode="numeric">
+ <button class="b g" onclick="act({action:'allow',chat_id:document.getElementById('allowId').value})">✅ Ruxsat</button>
+ <button class="b r" onclick="act({action:'deny',chat_id:document.getElementById('allowId').value})">🚫 Blok</button></div></div>`+
+ D.clients.map(c=>`<div class="card"><b>${esc(c.name||c.username||"Noma'lum")}</b>
+ ${c.username?`<span class="mut">@${esc(c.username)}</span>`:""}
+ <span class="badge">${c.allowed?"✅ ruxsat bor":"🚫 ruxsat yo'q"}</span>
+ <div class="mut">${esc(c.last_msg||"")} · ${c.cnt} xabar · ID: ${c.chat_id}</div>
+ ${c.summary?`<div class="mut">Xulosa: ${esc(c.summary.slice(0,200))}</div>`:""}
+ <button class="b g" onclick="act({action:'allow',chat_id:${c.chat_id}})">Ruxsat</button>
+ <button class="b r" onclick="act({action:'deny',chat_id:${c.chat_id}})">Blok</button>
+ <button class="b" onclick="clientHist(${c.chat_id})">Tarix</button></div>`).join("")}
+async function clientHist(cid){let r=await api("/api/azcc/action",{action:"client_messages",chat_id:cid});
+ chatMsgs=r.messages||[];convId=0;tab="chat";render()}
+function work(){let scopeSel=id=>`<select id="${id}"><option value="project">Loyiha</option><option value="common">Umumiy</option></select>`;
+ return `<div class="card"><b>➕ Vazifa</b><div class="row"><input id="taskT" placeholder="Vazifa">
+ ${scopeSel("taskS")}<input id="taskDue" type="datetime-local"></div>
+ <button class="b g" onclick="act({action:'task_add',title:taskT.value,scope:taskS.value,due:taskDue.value})">Qo'shish</button></div>
+ ${D.tasks.map(t=>`<div class="card">${scopeBadge(t.scope)} <b>${esc(t.title)}</b>
+ <span class="badge">${esc(t.status)}</span>${t.due?`<span class="mut">${fmt(t.due)}</span>`:""}
+ ${t.result?`<div class="mut">${esc(t.result.slice(0,300))}</div>`:""}<br>
+ <button class="b" onclick="act({action:'task_run',id:${t.id}})">▶️ Bajar</button>
+ <button class="b g" onclick="act({action:'task_status',id:${t.id},status:'done'})">✅</button>
+ <button class="b r" onclick="act({action:'task_status',id:${t.id},status:'cancelled'})">❌</button>
+ <button class="b" onclick="act({action:'convert',kind:'task',id:${t.id},scope:'${t.scope==="common"?"project":"common"}'})">Turini o'zgartir</button></div>`).join("")}
+ <div class="card"><b>⏰ Eslatma</b><div class="row"><input id="remT" placeholder="Eslatma matni">
+ ${scopeSel("remS")}<input id="remDue" type="datetime-local">
+ <select id="remRep"><option value="">Takrorsiz</option><option value="daily">Har kuni</option>
+ <option value="weekly">Har hafta</option><option value="monthly">Har oy</option></select></div>
+ <button class="b g" onclick="act({action:'reminder_add',text:remT.value,scope:remS.value,due:remDue.value,repeat:remRep.value})">Qo'shish</button></div>
+ ${D.reminders.map(r=>`<div class="card">${scopeBadge(r.scope)} ${esc(r.text)}
+ <span class="mut">${fmt(r.due)}${r.repeat?" · "+esc(r.repeat):""}</span>
+ <button class="b r" onclick="act({action:'reminder_del',id:${r.id}})">🗑</button>
+ <button class="b" onclick="act({action:'convert',kind:'reminder',id:${r.id},scope:'${r.scope==="common"?"project":"common"}'})">Turini o'zgartir</button></div>`).join("")}
+ <div class="card"><b>📅 Uchrashuv</b><div class="row"><input id="evT" placeholder="Uchrashuv">
+ ${scopeSel("evS")}<input id="evAt" type="datetime-local"></div>
+ <button class="b g" onclick="act({action:'event_add',title:evT.value,scope:evS.value,at:evAt.value})">Qo'shish</button></div>
+ ${D.events.map(e=>`<div class="card">${scopeBadge(e.scope)} ${esc(e.title)}
+ <span class="mut">${fmt(e.at)}</span>
+ <button class="b r" onclick="act({action:'event_del',id:${e.id}})">🗑</button>
+ <button class="b" onclick="act({action:'convert',kind:'event',id:${e.id},scope:'${e.scope==="common"?"project":"common"}'})">Turini o'zgartir</button></div>`).join("")}`}
+function history(){return `<div class="light"><div class="row"><input id="hq" placeholder="Tarixdan qidirish">
+ <button class="b" onclick="histSearch()">🔍 Qidir</button></div><div id="hres"></div>
+ <h3>Suhbatlar</h3>${D.conversations.map(c=>`<div class="card">
+ <label><input type="checkbox" class="hdel" value="${c.id}" style="width:auto">
+ <b>${esc(c.title||c.kind)}</b></label> <span class="badge">${esc(c.kind)}</span>
+ <div class="mut">${esc((c.last_msg||"").slice(0,120))} · ${c.cnt} xabar · ${fmt(c.updated)}</div>
+ <button class="b" onclick="openConv(${c.id})">Ochish</button></div>`).join("")}
+ <button class="b r" onclick="histDelete()">🗑 Tanlanganlarni butunlay o'chirish</button>
+ <h3>Hisobotlar</h3>${D.reports.map(r=>`<div class="card"><b>${esc(r.date)}</b>
+ <span class="badge">${esc(r.status)}</span>
+ <button class="b" onclick="showReport(${r.id})">O'qish</button></div>`).join("")||'<div class="mut">Hali yo\'q</div>'}
+ <div class="mut">Baza: ${D.stats.db_kb} KB · Xabarlar: ${D.stats.msgs}</div></div>`}
+async function histSearch(){let r=await api("/api/azcc/action",{action:"history_search",q:$("#hq").value});
+ $("#hres").innerHTML=(r.messages||[]).map(x=>`<div class="card"><span class="mut">${fmt(x.ts)} ${esc(x.role)}</span>
+ <div>${esc(x.content)}</div></div>`).join("")||'<div class="mut">Topilmadi</div>'}
+async function histDelete(){let ids=[...document.querySelectorAll(".hdel:checked")].map(x=>+x.value);
+ if(!ids.length)return toast("Tanlang");if(!confirm(ids.length+" suhbat butunlay o'chiriladi. Aniqmi?"))return;
+ act({action:"history_delete",conv_ids:ids})}
+async function showReport(id){let r=await api("/api/azcc/action",{action:"report_get",id});alert(r.content||"")}
+function prompts(){return `<div class="light">${Object.keys(D.prompts).map(sc=>`
+ <div class="card"><b>${esc(sc)}</b> <span class="badge">${["secretary","tasks"].includes(sc)?"Loyiha":"Umumiy"}</span>
+ <textarea id="pr_${sc}" rows="6">${esc(D.prompts[sc])}</textarea>
+ <button class="b g" onclick="act({action:'prompt_save',scope:'${sc}',content:document.getElementById('pr_${sc}').value})">💾 Saqlash (darrov kuchga kiradi)</button>
+ <button class="b" onclick="act({action:'prompt_rollback',scope:'${sc}'})">↩️ Oldingi versiya</button>
+ <div class="row"><input id="sample_${sc}" placeholder="Sinov xabari: Salom, narxi qancha?">
+ <button class="b" onclick="promptTest('${sc}')">🧪 Sinab ko'rish</button></div>
+ <div id="test_${sc}"></div></div>`).join("")}</div>`}
+async function promptTest(sc){let e=document.getElementById("test_"+sc);e.innerHTML="Sinov ketayapti...";
+ let r=await api("/api/azcc/action",{action:"prompt_test",scope:sc,
+ content:document.getElementById("pr_"+sc).value,sample:document.getElementById("sample_"+sc).value||"Salom, narxi qancha?"});
+ e.innerHTML=r.error?("❌ "+esc(r.error)):
+ `<div class="card"><b>Yangi prompt javobi:</b><div>${esc(r.new)}</div></div>
+  <div class="card"><b>Hozirgi prompt javobi:</b><div>${esc(r.old)}</div></div>`}
+function memory(){return `<div class="card"><b>➕ Xotira</b><div class="row">
+ <input id="memT" placeholder="Eslab qolinadigan fakt">
+ <select id="memS"><option value="common">Umumiy</option><option value="project">Loyiha</option></select></div>
+ <button class="b g" onclick="act({action:'memory_add',content:memT.value,scope:memS.value})">Qo'shish</button>
+ <div class="mut">Aizere suhbatlardan ham o'zi yozib boradi, manbasi ko'rinadi.</div></div>`+
+ D.memories.map(m=>`<div class="card">${m.pinned?"📌 ":""}${scopeBadge(m.scope)} ${esc(m.content)}
+ <div class="mut">Manba: ${esc(m.source||"manual")} · ${fmt(m.ts)}</div>
+ <button class="b" onclick="act({action:'memory_pin',id:${m.id}})">📌</button>
+ <button class="b" onclick="act({action:'convert',kind:'memory',id:${m.id},scope:'${m.scope==="common"?"project":"common"}'})">Turini o'zgartir</button>
+ <button class="b r" onclick="act({action:'memory_del',id:${m.id}})">🗑</button></div>`).join("")}
+function baza(){return `<div class="card"><b>Faol baza:</b>
+ ${esc((D.projects.find(p=>p.id===D.active_project)||{}).name||"")}
+ <div class="mut">${D.stats.db_kb} KB · ${D.stats.msgs} xabar · Oxirgi arxiv: ${esc(D.stats.last_archive||"yo'q")}</div></div>
+ <div class="card"><b>➕ Yangi loyiha bazasi</b><div class="row"><input id="projN" placeholder="Loyiha nomi">
+ <button class="b g" onclick="act({action:'project_create',name:projN.value})">Yaratish</button></div></div>
+ ${D.projects.map(p=>`<div class="card"><b>${esc(p.name)}</b>
+ ${p.id===D.active_project?'<span class="badge common">FAOL</span>':""}
+ <div class="mut">Oxirgi ishlatilgan: ${fmt(p.last_used)}</div>
+ ${p.id!==D.active_project?`<button class="b g" onclick="act({action:'project_switch',id:${p.id}})">Faollashtirish</button>
+ <button class="b r" onclick="if(confirm('Butunlay o\'chiriladi. Aniqmi?'))act({action:'project_delete',id:${p.id}})">O'chirish</button>`:""}
+ </div>`).join("")}
+ <div class="card"><b>🗄 Arxivlar (parolli zip, botga ketadi)</b><br>
+ ${[["daily","Kunlik"],["weekly","Haftalik"],["monthly","Oylik"],["all","Barcha xotiralar"]].map(([k,l])=>
+ `<button class="b" onclick="act({action:'archive_send',kind:'${k}'})">${l} yig'ib botga yuborish</button>`).join("")}
+ <div class="mut">Kunlik arxiv har kuni 21:30 da avtomatik ketadi. Oyning oxirgi kuni kunlik va oylik ikkalasi keladi.</div></div>
+ <div class="card"><b>Umumiy yadro</b><div class="mut">Ruxsatlar: ${D.policy.filter(p=>p.allowed).length} ·
+ Umumiy eslatmalar: ${D.reminders.filter(r=>r.scope==="common").length} ·
+ Baza almashsa ham saqlanadi.</div></div>`}
+function settings(){return `<div class="card"><b>Holat</b><br>
+ <button class="b g" onclick="cmd('/azresume')">▶️ Yoqish</button>
+ <button class="b" onclick="cmd('/azpause')">⏸ Pauza</button>
+ <button class="b r" onclick="if(confirm('Favqulodda stop. Aniqmi?'))cmd('/azstop')">🛑 Favqulodda stop</button></div>
+ <div class="card"><b>Tasdiq rejimi</b><div class="row">
+ ${["auto","smart","strict","manual"].map(m=>`<button class="b" onclick="act({action:'settings',approval:'${m}'})">${D.approval===m?"✅ ":""}${m}</button>`).join("")}
+ </div></div>
+ <div class="card"><b>Hisobot va arxiv</b><div class="mut">Har kuni 21:30 da hisobot tayyor xabari va kunlik arxiv.
+ Oyning oxirgi kuni oylik arxiv ham qo'shiladi.</div>
+ <button class="b" onclick="act({action:'report_build'})">📊 Hozir hisobot tayyorlash</button></div>
+ <div class="card"><b>Model</b><div class="mut">${esc(D.model)} · Vision: ${esc(D.vision)}</div>
+ <button class="b" onclick="cmd('/azkeycheck')">🔑 Kalit tekshiruvi</button></div>
+ <div class="card"><b>Kirish</b><br><button class="b r" onclick="localStorage.removeItem('azcc_token');location.reload()">Chiqish</button></div>`}
+load();setInterval(()=>{if(tab!=="chat")load()},20000);
+</script></body></html>
+"""
 
 if __name__=="__main__":
     _start()
