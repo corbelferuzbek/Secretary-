@@ -32,7 +32,10 @@ def load_env():
             if "=" in line and not line.strip().startswith("#"):
                 k,v=line.split("=",1); vals[k.strip()]=v.strip().strip("\"'")
     vals.update(os.environ); return vals
-E=load_env(); g=lambda k,d="": E.get(k) or d
+E=load_env()
+def g(k,d=""):
+    v=(E.get(k) or d).strip().strip("\"'").strip()
+    return v or d
 API_ID=int(g("TELEGRAM_API_ID","0") or 0); API_HASH=g("TELEGRAM_API_HASH"); SESSION=g("TELEGRAM_SESSION")
 OWNER=int(g("OWNER_TELEGRAM_ID","0") or 0); OWNER_NAME=g("OWNER_NAME","Feruzbek Ro'ziboyev")
 GROQ_KEY=g("GROQ_API_KEY"); MODEL=g("GROQ_MODEL","openai/gpt-oss-120b")
@@ -40,6 +43,9 @@ GEMINI_KEY=g("GEMINI_API_KEY")
 VISION_MODEL=g("VISION_MODEL","gemini-3.5-flash-lite")
 VISION_FALLBACK=g("VISION_FALLBACK","gemini-3.1-flash-lite")
 GROQ_VISION_MODEL=g("GROQ_VISION_MODEL","meta-llama/llama-4-scout-17b-16e-instruct")
+if GROQ_KEY.startswith(("AIza","AQ.")) and GEMINI_KEY.startswith("gsk_"):
+    GROQ_KEY,GEMINI_KEY=GEMINI_KEY,GROQ_KEY
+    log.warning("GROQ_API_KEY va GEMINI_API_KEY joyi almashgan edi, kodda tuzatildi")
 WHISPER_MODEL=g("WHISPER_MODEL","whisper-large-v3-turbo")
 TAVILY=g("TAVILY_API_KEY"); BOT_TOKEN=g("BOT_TOKEN"); API_TOKEN=g("API_TOKEN")
 DB_PATH=g("AIZERE_DB_PATH","data/aizere.db"); COOLDOWN=int(g("COOLDOWN_SECONDS","60"))
@@ -110,7 +116,10 @@ async def ai_complete(messages,model=None,max_tokens=700):
             try: return body["choices"][0]["message"]["content"].strip()
             except Exception: raise AIError("bad_response")
         if st==429: raise AIError("quota")
-        if st in (401,403): raise AIError("auth")
+        if st in (401,403):
+            err=(body.get("error") or {}) if isinstance(body,dict) else {}
+            log.error("groq auth %s code=%s model=%s",st,err.get("code"),payload.get("model"))
+            raise AIError(f"auth{st}")
         if attempt<2: await asyncio.sleep(1.5*(attempt+1))
     raise AIError("transient")
 VISION_PROMPT=("Faqat ko'rganingni ayt: buyum, rang, holat, nuqson, rasmdagi yozuv. "
@@ -270,7 +279,7 @@ async def secretary_reply(cid,text,name=""):
     if card: msgs.append({"role":"system","content":card})
     try: raw=await ai_complete(msgs)
     except AIError as e:
-        if e.kind in ("quota","auth","not_configured"):
+        if e.kind in ("quota","not_configured") or e.kind.startswith("auth"):
             set_state("paused","1"); await notify_owner(f"⛔ Aizere to'xtatildi (AI: {e.kind}). /azresume bilan yoqing.")
         return ("deferred",30)
     approval="[[APPROVAL]]" in raw.upper(); important="[[IMPORTANT]]" in raw.upper()
@@ -299,7 +308,7 @@ async def secretary_reply(cid,text,name=""):
 
 # ---------- komandalar ----------
 HELP="""Aizere buyruqlari:
-/azstatus /azpause /azresume /azstop
+/azstatus /azkeycheck /azpause /azresume /azstop
 /azallow ID /azdeny ID /azlist
 /azpending /azapprove ID /azreject ID /azqueue [approve all|reject all]
 /azapproval auto|smart|strict|manual
@@ -350,6 +359,20 @@ async def handle_command(text,send):
         add_msg(OWNER,"assistant",out); return out
     cmd,_,rest=t.partition(" "); cmd=cmd.lower().split("@")[0][3:]; rest=rest.strip()
     try:
+        if cmd=="keycheck":
+            def desc(k,prefix):
+                if not k: return "yo'q"
+                fmt="to'g'ri format" if k.startswith(prefix) else "FORMAT XATO"
+                return f"{fmt}, uzunlik {len(k)}"
+            lines=[f"Groq kalit: {desc(GROQ_KEY,('gsk_',))}",
+                   f"Gemini kalit: {desc(GEMINI_KEY,('AIza','AQ.'))}",
+                   f"Model: {MODEL}",f"Vision: {VISION_MODEL}"]
+            try:
+                await ai_complete([{"role":"user","content":"1 deb yoz"}],max_tokens=5)
+                lines.append("Groq test: ✅ ishlayapti")
+            except AIError as e:
+                lines.append(f"Groq test: ❌ {e.kind}")
+            return "\n".join(lines)
         if cmd=="help": return HELP
         if cmd=="status":
             return (f"{'⏸ PAUSED' if paused() else '▶️ ACTIVE'} | tasdiq: {state('approval_mode','smart')}\n"
