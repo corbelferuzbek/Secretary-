@@ -47,7 +47,7 @@ if GROQ_KEY.startswith(("AIza","AQ.")) and GEMINI_KEY.startswith("gsk_"):
     GROQ_KEY,GEMINI_KEY=GEMINI_KEY,GROQ_KEY
     log.warning("GROQ_API_KEY va GEMINI_API_KEY joyi almashgan edi, kodda tuzatildi")
 WHISPER_MODEL=g("WHISPER_MODEL","whisper-large-v3-turbo")
-TAVILY=g("TAVILY_API_KEY"); BOT_TOKEN=g("BOT_TOKEN"); API_TOKEN=g("API_TOKEN")
+TAVILY=g("TAVILY_API_KEY"); BOT_TOKEN=g("BOT_TOKEN"); API_TOKEN=g("API_TOKEN").strip()
 DB_PATH=g("AIZERE_DB_PATH","data/aizere.db"); COOLDOWN=int(g("COOLDOWN_SECONDS","60"))
 MAX_HOUR=int(g("MAX_REPLIES_PER_HOUR","10")); MAX_FILE_MB=int(g("MAX_FILE_MB","10"))
 DIGEST_HOUR=int(g("DAILY_DIGEST_HOUR","21"))
@@ -1357,7 +1357,7 @@ def app(environ,start_response):
                                  ("Content-Length",str(len(body)))]); return [body]
     if path.startswith("/api/"):
         if not API_TOKEN: return reply("403 Forbidden",{"error":"API o'chiq. Render env ga API_TOKEN qo'ying."})
-        if environ.get("HTTP_AUTHORIZATION")!=f"Bearer {API_TOKEN}" and environ.get("HTTP_X_API_TOKEN")!=API_TOKEN:
+        if environ.get("HTTP_AUTHORIZATION")!=f"Bearer {API_TOKEN}" and (environ.get("HTTP_X_API_TOKEN") or "").strip()!=API_TOKEN:
             return reply("401 Unauthorized",{"error":"token xato"})
         try:
             if path=="/api/panel": return reply("200 OK",panel_data())
@@ -1427,14 +1427,28 @@ const TABS=[["home","🏠 Bosh"],["chat","💬 Chat"],["pending","📝 Tasdiq"],
 const $=s=>document.querySelector(s),esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const fmt=ts=>ts?new Date(ts*1000).toLocaleString("uz",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}):"";
 function toast(t){let e=$("#toast");e.textContent=t;e.style.display="block";setTimeout(()=>e.style.display="none",2600)}
-async function api(path,body){let r=await fetch(path,{method:body?"POST":"GET",
- headers:{"Content-Type":"application/json","X-API-Token":localStorage.azcc_token||""},
- body:body?JSON.stringify(body):undefined});
- if(r.status===401){let t=prompt("AZCC token:");if(t){localStorage.azcc_token=t;return api(path,body)}}
- return r.json()}
+async function api(path,body){let r;
+ try{r=await fetch(path,{method:body?"POST":"GET",
+ headers:{"Content-Type":"application/json","X-API-Token":(localStorage.azcc_token||"").trim()},
+ body:body?JSON.stringify(body):undefined})}
+ catch(e){return{error:"Serverga ulanib bo'lmadi. Internet yoki Render uyg'onishini tekshiring."}}
+ if(r.status===401){let t=prompt("AZCC token (Render env dagi API_TOKEN):");
+  if(t&&t.trim()){localStorage.azcc_token=t.trim();return api(path,body)}
+  return{error:"Token kiritilmadi yoki xato."}}
+ let d=await r.json().catch(()=>({error:"Server javobi tushunarsiz."}));
+ if(!r.ok&&!d.error)d.error="Server xatosi: "+r.status;
+ return d}
 async function act(d){let r=await api("/api/azcc/action",d);if(r.error)toast("❌ "+r.error);else toast("✅ Tayyor");await load();return r}
 async function cmd(c){let r=await api("/api/command",{command:c});toast((r.reply||"").slice(0,120));await load();return r}
-async function load(){D=await api("/api/panel");render()}
+async function load(){D=await api("/api/panel");
+ if(!D||D.error||!D.pending){$("#status").innerHTML='<span class="off">❌ XATO</span>';
+  $("#nav").innerHTML="";
+  $("#main").innerHTML=`<div class="card"><b>⚠️ Ma'lumot kelmadi</b>
+  <div class="mut">${esc((D&&D.error)||"Noma'lum xato")}</div><br>
+  <button class="b g" onclick="load()">↻ Qayta urinish</button>
+  <button class="b" onclick="localStorage.removeItem('azcc_token');location.reload()">🔑 Tokenni qayta kiritish</button></div>`;
+  return}
+ render()}
 function nav(){$("#nav").innerHTML=TABS.map(([k,l])=>
  `<button class="${tab===k?"act":""}" onclick="tab='${k}';render()">${l}${k==="pending"&&D.pending.length?" ("+D.pending.length+")":""}</button>`).join("");
  $("#status").innerHTML=D.paused?'<span class="off">⏸ PAUSED</span>':'<span class="on">▶️ ACTIVE</span>'}
