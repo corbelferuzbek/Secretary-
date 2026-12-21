@@ -32,11 +32,20 @@ def load_env():
             if "=" in line and not line.strip().startswith("#"):
                 k,v=line.split("=",1); vals[k.strip()]=v.strip().strip("\"'")
     vals.update(os.environ); return vals
-E=load_env(); g=lambda k,d="": E.get(k) or d
+E=load_env()
+def g(k,d=""):
+    v=(E.get(k) or d).strip().strip("\"'").strip()
+    return v or d
 API_ID=int(g("TELEGRAM_API_ID","0") or 0); API_HASH=g("TELEGRAM_API_HASH"); SESSION=g("TELEGRAM_SESSION")
 OWNER=int(g("OWNER_TELEGRAM_ID","0") or 0); OWNER_NAME=g("OWNER_NAME","Feruzbek Ro'ziboyev")
 GROQ_KEY=g("GROQ_API_KEY"); MODEL=g("GROQ_MODEL","openai/gpt-oss-120b")
-VISION_MODEL=g("VISION_MODEL","meta-llama/llama-4-scout-17b-16e-instruct")
+GEMINI_KEY=g("GEMINI_API_KEY")
+VISION_MODEL=g("VISION_MODEL","gemini-3.5-flash-lite")
+VISION_FALLBACK=g("VISION_FALLBACK","gemini-3.1-flash-lite")
+GROQ_VISION_MODEL=g("GROQ_VISION_MODEL","meta-llama/llama-4-scout-17b-16e-instruct")
+if GROQ_KEY.startswith(("AIza","AQ.")) and GEMINI_KEY.startswith("gsk_"):
+    GROQ_KEY,GEMINI_KEY=GEMINI_KEY,GROQ_KEY
+    log.warning("GROQ_API_KEY va GEMINI_API_KEY joyi almashgan edi, kodda tuzatildi")
 WHISPER_MODEL=g("WHISPER_MODEL","whisper-large-v3-turbo")
 TAVILY=g("TAVILY_API_KEY"); BOT_TOKEN=g("BOT_TOKEN"); API_TOKEN=g("API_TOKEN")
 DB_PATH=g("AIZERE_DB_PATH","data/aizere.db"); COOLDOWN=int(g("COOLDOWN_SECONDS","60"))
@@ -108,15 +117,49 @@ async def ai_complete(messages,model=None,max_tokens=700):
             try: return body["choices"][0]["message"]["content"].strip()
             except Exception: raise AIError("bad_response")
         if st==429: raise AIError("quota")
-        if st in (401,403): raise AIError("auth")
+        if st in (401,403):
+            err=(body.get("error") or {}) if isinstance(body,dict) else {}
+            log.error("groq auth %s code=%s model=%s",st,err.get("code"),payload.get("model"))
+            raise AIError(f"auth{st}")
         if attempt<2: await asyncio.sleep(1.5*(attempt+1))
     raise AIError("transient")
-async def ai_vision(image_bytes,caption):
+VISION_PROMPT=("Faqat ko'rganingni ayt: buyum, rang, holat, nuqson, rasmdagi yozuv. "
+    "Aniq ko'rmagan narsangni taxmin qilma, 'aniq ko'rinmayapti' deb yoz. "
+    "Narx, va'da, maslahat berma. Qisqa va fakt bilan yoz.")
+async def _gemini_vision(model,image_bytes,caption):
+    if not GEMINI_KEY: raise AIError("not_configured")
     b64=base64.b64encode(image_bytes).decode()
-    msgs=[{"role":"system","content":get_prompt("global")},
-          {"role":"user","content":[{"type":"text","text":caption or "Bu rasmda nima bor? Qisqa tasvirla."},
+    prompt=VISION_PROMPT+(f"\nMijoz izohi: {caption}" if caption else "")
+    payload={"contents":[{"parts":[{"text":prompt},
+        {"inline_data":{"mime_type":"image/jpeg","data":b64}}]}],
+        "generationConfig":{"maxOutputTokens":500,"temperature":0.1}}
+    url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    st,body=await asyncio.to_thread(_post,url,{"x-goog-api-key":GEMINI_KEY,"Content-Type":"application/json"},payload)
+    if st==429: raise AIError("quota")
+    if st in (400,401,403,404): raise AIError("auth")
+    if st!=200: raise AIError("transient")
+    try:
+        parts=body["candidates"][0]["content"]["parts"]
+        text="".join(x.get("text","") for x in parts).strip()
+    except Exception: raise AIError("bad_response")
+    if not text: raise AIError("bad_response")
+    return text
+async def _groq_vision(image_bytes,caption):
+    b64=base64.b64encode(image_bytes).decode()
+    msgs=[{"role":"system","content":VISION_PROMPT},
+          {"role":"user","content":[{"type":"text","text":caption or "Bu rasmda nima bor?"},
            {"type":"image_url","image_url":{"url":f"data:image/jpeg;base64,{b64}"}}]}]
-    return await ai_complete(msgs,model=VISION_MODEL,max_tokens=600)
+    return await ai_complete(msgs,model=GROQ_VISION_MODEL,max_tokens=600)
+async def ai_vision(image_bytes,caption):
+    last=None
+    for model in (VISION_MODEL,VISION_FALLBACK):
+        if not model: continue
+        try: return await _gemini_vision(model,image_bytes,caption)
+        except AIError as e:
+            last=e; log.warning("vision %s: %s",model,e.kind)
+    try: return await _groq_vision(image_bytes,caption)
+    except AIError as e:
+        log.warning("vision groq: %s",e.kind); raise last or e
 async def ai_transcribe(audio_bytes,filename="voice.ogg"):
     # Groq Whisper, multipart qo'lda yig'iladi
     boundary="----aizere"+hashlib.md5(str(time.time()).encode()).hexdigest()
@@ -236,7 +279,7 @@ async def secretary_reply(cid,text,name=""):
     if card: msgs.append({"role":"system","content":card})
     try: raw=await ai_complete(msgs)
     except AIError as e:
-        if e.kind in ("quota","auth","not_configured"):
+        if e.kind in ("quota","not_configured") or e.kind.startswith("auth"):
             set_state("paused","1"); await notify_owner(f"⛔ Aizere to'xtatildi (AI: {e.kind}). /azresume bilan yoqing.")
         return ("deferred",30)
     approval="[[APPROVAL]]" in raw.upper(); important="[[IMPORTANT]]" in raw.upper()
@@ -316,12 +359,26 @@ async def handle_command(text,send):
         add_msg(OWNER,"assistant",out); return out
     cmd,_,rest=t.partition(" "); cmd=cmd.lower().split("@")[0][3:]; rest=rest.strip()
     try:
+        if cmd=="keycheck":
+            def desc(k,prefix):
+                if not k: return "yo'q"
+                fmt="to'g'ri format" if k.startswith(prefix) else "FORMAT XATO"
+                return f"{fmt}, uzunlik {len(k)}"
+            lines=[f"Groq kalit: {desc(GROQ_KEY,('gsk_',))}",
+                   f"Gemini kalit: {desc(GEMINI_KEY,('AIza','AQ.'))}",
+                   f"Model: {MODEL}",f"Vision: {VISION_MODEL}"]
+            try:
+                await ai_complete([{"role":"user","content":"1 deb yoz"}],max_tokens=5)
+                lines.append("Groq test: ✅ ishlayapti")
+            except AIError as e:
+                lines.append(f"Groq test: ❌ {e.kind}")
+            return "\n".join(lines)
         if cmd=="help": return HELP
         if cmd=="status":
             return (f"{'⏸ PAUSED' if paused() else '▶️ ACTIVE'} | tasdiq: {state('approval_mode','smart')}\n"
                     f"Allowlist: {one('SELECT COUNT(*) c FROM policy WHERE allowed=1')['c']} | "
                     f"Kutilmoqda: {one(chr(34)+'SELECT COUNT(*) c FROM pending WHERE status='+chr(39)+'pending'+chr(39)+chr(34))['c'] if False else one('SELECT COUNT(*) c FROM pending WHERE status=?',('pending',))['c']}\n"
-                    f"Model: {MODEL} | Vision: {VISION_MODEL}")
+                    f"Model: {MODEL} | Vision: {VISION_MODEL} -> {VISION_FALLBACK} -> Groq")
         if cmd=="pause": set_state("paused","1"); return "⏸ To'xtatildi."
         if cmd=="resume": set_state("emergency","0"); set_state("paused","0"); return "▶️ Yoqildi (faqat allowlist)."
         if cmd=="stop": set_state("emergency","1"); set_state("paused","1"); return "🛑 Favqulodda to'xtatildi. /azresume bilan qayta yoqiladi."
@@ -498,7 +555,11 @@ class App:
             # rasm (2-daraja)
             elif event.photo:
                 data=await event.download_media(file=bytes)
-                desc=redact(await ai_vision(data,text))
+                try: desc=redact(await ai_vision(data,text))
+                except AIError as e:
+                    await notify_owner(f"⚠️ {name} ({cid}) rasm yubordi, vision ishlamadi ({e.kind}). O'zingiz ko'ring.")
+                    await self.send(cid,"Rasmni hozir ko'ra olmadim, egasiga xabar berdim. Yozib yuborsangiz ham bo'ladi.")
+                    return
                 add_msg(cid,"user",f"[rasm] {text} | Tasvir: {desc}")
                 await self.deliver(cid,await secretary_reply(cid,f"Mijoz rasm yubordi. Tasvir: {desc}. Izohi: {text}",name),name); return
             # fayl (2-daraja)
@@ -517,27 +578,149 @@ class App:
             add_msg(cid,"user",text)
             await self.deliver(cid,await secretary_reply(cid,text,name),name)
         except Exception as e: log.error("handle %s",type(e).__name__)
+    # ---------- tugmali panel ----------
+    def _btn(self,rows):
+        from telethon import Button
+        return [[Button.inline(t,d.encode()) for t,d in row] for row in rows]
+    def _back(self,rows,to="menu"):
+        return rows+[[("⬅️ Orqaga",f"s:{to}"),("🏠 Menyu","s:menu")]]
+    async def screen(self,name,arg=""):
+        H=handle_command; S=self.send
+        if name=="menu":
+            txt="🎛 Aizere paneli\n\n"+await H("/azstatus",S)
+            rows=[[("▶️ Yoqish","c:resume"),("⏸ Pauza","c:pause")],
+                  [("📝 Tasdiq navbati","s:pending"),("👥 Mijozlar","s:clients")],
+                  [("✅ Vazifalar","s:tasks"),("⏰ Eslatmalar","s:remind")],
+                  [("📅 Kalendar","s:calendar"),("🧠 Xotira","s:memory")],
+                  [("📊 Kunlik xulosa","c:digest"),("🔍 Qidiruv","w:search")],
+                  [("⚙️ Sozlamalar","s:settings"),("🛑 Favqulodda stop","s:stop")]]
+            return txt,rows
+        if name=="settings":
+            rows=[[("🔐 Ruxsatlar (allowlist)","s:policy")],
+                  [("📝 Tasdiq rejimi","s:approval")],
+                  [("✍️ Promptlar","s:prompts")],
+                  [("🔑 Kalit tekshiruvi","c:keycheck"),("📊 Holat","c:status")]]
+            return "⚙️ Sozlamalar",self._back(rows)
+        if name=="stop":
+            return "🛑 Favqulodda to'xtatilsinmi? Aizere hech kimga javob bermaydi.",[
+                [("🛑 Ha, to'xtat","c:stop")],[("⬅️ Yo'q, qaytish","s:menu")]]
+        if name=="approval":
+            cur=state("approval_mode","smart")
+            rows=[[(("✅ " if cur==m else "")+m,f"c:approval {m}")] for m in ("auto","smart","strict","manual")]
+            return f"📝 Tasdiq rejimi (hozir: {cur})",self._back(rows,"settings")
+        if name=="pending":
+            rows_db=q("SELECT * FROM pending WHERE status='pending' ORDER BY id LIMIT 10")
+            txt=await H("/azpending",S); rows=[]
+            for r in rows_db:
+                rows.append([(f"✅ #{r['id']} yubor",f"ap:{r['id']}"),(f"❌ #{r['id']} rad et",f"rj:{r['id']}")])
+            if len(rows_db)>1:
+                rows.append([("✅ Hammasini yubor","c:queue approve all"),("❌ Hammasini rad et","c:queue reject all")])
+            return "📝 Tasdiq navbati\n\n"+txt,self._back(rows)
+        if name=="clients":
+            rows_db=q("SELECT * FROM clients ORDER BY last_at DESC LIMIT 15"); rows=[]
+            for r in rows_db:
+                rows.append([((r["name"] or str(r["chat_id"]))[:30],f"s:client:{r['chat_id']}")])
+            return "👥 Mijozlar" if rows else "👥 Hali mijoz yo'q.",self._back(rows)
+        if name=="client":
+            cid=int(arg); txt=client_card(cid) or "Topilmadi."
+            rows=[[("✅ Ruxsat ber",f"c:allow {cid}"),("🚫 Blokla",f"c:deny {cid}")],
+                  [("📄 Suhbat xulosasi",f"c:summary {cid}")]]
+            return txt,self._back(rows,"clients")
+        if name=="policy":
+            rows_db=q("SELECT * FROM policy ORDER BY chat_id LIMIT 20"); rows=[]
+            for r in rows_db:
+                rows.append([(f"{'✅' if r['allowed'] else '🚫'} {r['chat_id']}",f"s:client:{r['chat_id']}")])
+            rows.append([("➕ ID bilan ruxsat","w:allow"),("➖ ID bilan blok","w:deny")])
+            return "🔐 Ruxsatlar. O'zgartirish uchun ID ni bosing.",self._back(rows,"settings")
+        if name=="tasks":
+            rows_db=q("SELECT * FROM tasks ORDER BY id DESC LIMIT 8"); rows=[[("➕ Yangi vazifa","w:task")]]
+            for r in rows_db:
+                if r["status"] in ("pending","failed","needs_review"):
+                    rows.append([(f"▶️ #{r['id']} bajar",f"c:tasks run {r['id']}"),
+                                 (f"✅ #{r['id']}",f"c:tasks done {r['id']}"),
+                                 (f"❌ #{r['id']}",f"c:tasks cancel {r['id']}")])
+            return "✅ Vazifalar\n\n"+await H("/aztasks",S),self._back(rows)
+        if name=="remind":
+            rows_db=q("SELECT * FROM reminders WHERE done=0 ORDER BY due LIMIT 10")
+            rows=[[("➕ Yangi eslatma","w:remind")]]
+            for r in rows_db: rows.append([(f"🗑 #{r['id']} o'chir",f"c:remind del {r['id']}")])
+            return "⏰ Eslatmalar\n\n"+await H("/azremind",S),self._back(rows)
+        if name=="calendar":
+            rows_db=q("SELECT * FROM events WHERE at>=? ORDER BY at LIMIT 10",(time.time()-3600,))
+            rows=[[("➕ Yangi uchrashuv","w:event")]]
+            for r in rows_db: rows.append([(f"🗑 #{r['id']} o'chir",f"c:event del {r['id']}")])
+            return "📅 Kalendar\n\n"+await H("/azcalendar",S),self._back(rows)
+        if name=="memory":
+            rows_db=q("SELECT * FROM memories ORDER BY id DESC LIMIT 10")
+            rows=[[("➕ Xotiraga yoz","w:memory")]]
+            for r in rows_db: rows.append([(f"🗑 #{r['id']} o'chir",f"c:memory del {r['id']}")])
+            return "🧠 Xotira\n\n"+await H("/azmemory",S),self._back(rows)
+        if name=="prompts":
+            rows=[[(sc,f"s:prompt:{sc}")] for sc in DEFAULT_PROMPTS]
+            return "✍️ Promptlar",self._back(rows,"settings")
+        if name=="prompt":
+            sc=arg
+            rows=[[("✏️ Yangi variant taklif qil",f"w:prompt:{sc}")],
+                  [("↩️ Oldingi versiyaga qayt",f"c:prompt rollback {sc}")]]
+            return await H(f"/azprompt {sc}",S),self._back(rows,"prompts")
+        return await self.screen("menu")
+    WAIT_PROMPTS={
+        "task":"✍️ Vazifani yozing:",
+        "memory":"✍️ Xotiraga nima yozay?",
+        "remind":"✍️ Eslatmani vaqt bilan yozing. Misol: ertaga 10 da mijozga yoz",
+        "event":"✍️ Uchrashuvni vaqt bilan yozing. Misol: ertaga 15:00 uchrashuv",
+        "search":"🔍 Nimani qidiray?",
+        "allow":"✍️ Ruxsat beriladigan Telegram ID ni yozing:",
+        "deny":"✍️ Bloklanadigan Telegram ID ni yozing:",
+    }
+    def wait_command(self,wait,text):
+        if wait=="task": return f"/aztasks add {text}"
+        if wait=="memory": return f"/azmemory add {text}"
+        if wait=="remind": return f"/azremind {text}"
+        if wait=="event": return f"/azevent add {text}"
+        if wait=="search": return f"/azsearch {text}"
+        if wait in ("allow","deny"): return f"/az{wait} {text.strip()}"
+        if wait.startswith("prompt:"): return f"/azprompt propose {wait[7:]} {text}"
+        return text
     async def panel_msg(self,event):
         if not event.is_private or event.sender_id!=OWNER: return
         text=(event.raw_text or "").strip()
         if text.split("@")[0] in ("/start","/panel","/menu"):
-            set_state("panel_chat","1")
-            from telethon import Button
-            btn=[[Button.inline("⏸ Pause",b"c:pause"),Button.inline("▶️ Resume",b"c:resume")],
-                 [Button.inline("📝 Kutilayotgan",b"c:pending"),Button.inline("📊 Holat",b"c:status")],
-                 [Button.inline("✅ Vazifalar",b"c:tasks"),Button.inline("📊 Xulosa",b"c:digest")]]
-            await event.respond("🎛 Aizere paneli\n\n"+await handle_command("/azstatus",self.send),buttons=btn); return
-        if text: await event.respond((await handle_command(text,self.send))[:4000])
+            set_state("panel_chat","1"); set_state("panel_wait","")
+            txt,rows=await self.screen("menu")
+            await event.respond(txt[:4000],buttons=self._btn(rows)); return
+        wait=state("panel_wait")
+        if wait and text and not text.startswith("/az"):
+            set_state("panel_wait","")
+            out=await handle_command(self.wait_command(wait,text),self.send)
+            txt,rows=await self.screen("menu")
+            await event.respond((out+"\n\n"+txt)[:4000],buttons=self._btn(rows)); return
+        if text:
+            out=await handle_command(text,self.send)
+            txt,rows=await self.screen("menu")
+            await event.respond((out+"\n\n"+txt)[:4000],buttons=self._btn(rows))
     async def panel_cb(self,event):
         if event.sender_id!=OWNER: return
         data=event.data.decode(); await event.answer()
         kind,_,arg=data.partition(":")
-        cmd={"/pause":"/azpause"}.get(data)
-        mapping={"pause":"/azpause","resume":"/azresume","pending":"/azpending","status":"/azstatus",
-                 "tasks":"/aztasks","digest":"/azdigest"}
-        if kind=="c" and arg in mapping: await event.edit((await handle_command(mapping[arg],self.send))[:4000])
-        elif kind in ("ap","rj"):
-            await event.edit(await handle_command(f"/az{'approve' if kind=='ap' else 'reject'} {arg}",self.send))
+        try:
+            if kind=="s":
+                name,_,sub=arg.partition(":")
+                txt,rows=await self.screen(name,sub)
+                await event.edit(txt[:4000],buttons=self._btn(rows))
+            elif kind=="w":
+                set_state("panel_wait",arg)
+                prompt=self.WAIT_PROMPTS.get(arg,f"✍️ {arg} prompti uchun yangi matnni yozing:")
+                await event.edit(prompt,buttons=self._btn([[("⬅️ Bekor qilish","s:menu")]]))
+            elif kind=="c":
+                out=await handle_command("/az"+arg,self.send)
+                txt,rows=await self.screen("menu")
+                await event.edit((out+"\n\n"+txt)[:4000],buttons=self._btn(rows))
+            elif kind in ("ap","rj"):
+                out=await handle_command(f"/az{'approve' if kind=='ap' else 'reject'} {arg}",self.send)
+                txt,rows=await self.screen("pending")
+                await event.edit((out+"\n\n"+txt)[:4000],buttons=self._btn(rows))
+        except Exception as e: log.error("panel_cb %s",type(e).__name__)
 
 async def main_async():
     global app_ref
